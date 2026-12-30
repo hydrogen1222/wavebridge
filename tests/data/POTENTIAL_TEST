@@ -1,0 +1,9 @@
+# GTH pseudopotentials for PBE (Goedecker, Teter, Hutter, PRB 54, 1703; Krack, TCA 114, 145)
+H GTH-PBE-q1 GTH-PBE
+    1
+     0.20000000    2    -4.17890044     0.72446331
+    0
+Li GTH-PBE-q3 GTH-PBE
+    3
+     0.40000000    4   -14.08115455     9.62621962    -1.78361605     0.08515207
+    0

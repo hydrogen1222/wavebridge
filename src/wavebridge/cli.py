@@ -1,0 +1,134 @@
+"""Command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from . import __version__
+from .errors import WaveBridgeError
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wavebridge",
+        description="Use a converged CP2K run as the starting guess for VASP, and the other way round.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  wavebridge to-vasp cp2k/Li2S.inp vasp/        write vasp/WAVECAR from the CP2K run
+  wavebridge to-cp2k vasp/WAVECAR cp2k/Li2S.inp write the .wfn or .kp that Li2S.inp needs
+  wavebridge info vasp/WAVECAR                  what is in this file?
+  wavebridge compare old/WAVECAR new/WAVECAR    how similar are the occupied states?""",
+    )
+    p.add_argument("--version", action="version", version=f"wavebridge {__version__}")
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    a = sub.add_parser("to-vasp", help="CP2K -> VASP: write a WAVECAR")
+    a.add_argument("input", help="CP2K input (or PROJECT-1.restart after an optimisation)")
+    a.add_argument("paths", nargs="*", metavar="VASP_DIR | FILE",
+                   help="folder with POSCAR, INCAR, KPOINTS, POTCAR (WAVECAR goes there), and if it is not found "
+                        "by itself the CP2K file: .wfn, .kp or .mokp")
+    a.add_argument("-o", "--output", help="write to this file instead of VASP_DIR/WAVECAR")
+    a.add_argument("--encut", type=float, help="ENCUT in eV (default: from the VASP folder)")
+    a.add_argument("--nbands", type=int, help="NBANDS (default: from the VASP folder)")
+    a.add_argument("--ispin", type=int, choices=(1, 2), help="ISPIN (default: from the INCAR)")
+    a.add_argument("--drop-lowest", type=int, default=0, metavar="N",
+                   help="leave out the N lowest orbitals per spin (semicore states that VASP's POTCAR has frozen)")
+    a.add_argument("--gamma-only", action="store_true", help="write the format of vasp_gam")
+
+    b = sub.add_parser("to-cp2k", help="VASP -> CP2K: write a .wfn or .kp file")
+    b.add_argument("wavecar", help="WAVECAR, or the folder that holds it")
+    b.add_argument("input", help="CP2K input of the run to be started")
+    b.add_argument("-o", "--output", help="output file (default: the restart name that the CP2K input expects)")
+    b.add_argument("--poscar", help="POSCAR of the VASP run (default: next to the WAVECAR)")
+
+    for q in (a, b):
+        q.add_argument("--cp2k-data", metavar="DIR", help="folder with CP2K's basis set files (default: $CP2K_DATA_DIR)")
+        q.add_argument("-f", "--force", action="store_true", help="replace an existing output file")
+
+    c = sub.add_parser("info", help="describe a WAVECAR, .wfn, .kp or .mokp file")
+    c.add_argument("files", nargs="+")
+    d = sub.add_parser("compare", help="compare the occupied states of two WAVECAR files")
+    d.add_argument("a")
+    d.add_argument("b")
+    return p
+
+
+def _sort_paths(paths):
+    folder = restart = None
+    for p in paths:
+        if os.path.isdir(p):
+            if folder:
+                raise WaveBridgeError(f"two folders given: {folder} and {p}")
+            folder = p
+        elif os.path.isfile(p):
+            if restart:
+                raise WaveBridgeError(f"two wavefunction files given: {restart} and {p}")
+            restart = p
+        else:
+            raise WaveBridgeError(f"{p} does not exist")
+    return folder, restart
+
+
+def _table(rows, indent="  "):
+    width = max(len(a) for a, _ in rows)
+    for a, b in rows:
+        print(f"{indent}{a:<{width}}  {b}")
+
+
+def _print_report(rep, where):
+    print(f"wrote {rep.output}")
+    _table(rep.facts)
+    for w in rep.warnings:
+        print(f"\nnote: {w}")
+    print(f"\n{where}")
+    for line in rep.next_steps:
+        print(f"  {line}")
+
+
+def main(argv=None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "to-vasp":
+            from .convert import to_vasp
+
+            vasp_dir, restart = _sort_paths(args.paths)
+            rep = to_vasp(args.input, restart, vasp_dir, args.output, args.encut, args.nbands, args.ispin,
+                          args.drop_lowest, args.gamma_only, args.cp2k_data, args.force)
+            _print_report(rep, "INCAR settings that use it:")
+        elif args.command == "to-cp2k":
+            from .convert import to_cp2k
+
+            rep = to_cp2k(args.wavecar, args.input, args.output, args.cp2k_data, args.force, args.poscar)
+            _print_report(rep, "CP2K input settings that use it:")
+        elif args.command == "info":
+            from .inspect import describe
+
+            for i, f in enumerate(args.files):
+                print(("\n" if i else "") + str(f))
+                _table(describe(f))
+        else:
+            from .inspect import compare
+
+            print("shared part of the occupied states (1 = identical)")
+            print("  spin  k-point                     bands     mean    worst")
+            for r in compare(args.a, args.b):
+                k = "(" + ", ".join(f"{x + 0.0:.4f}" for x in r["kpt"]) + ")"
+                if r["mean"] is None:
+                    print(f"  {r['spin']:<4}  {k:<26}  {r['bands'][0]}/{r['bands'][1]}: different occupation")
+                else:
+                    print(f"  {r['spin']:<4}  {k:<26}  {r['bands'][0]:<6} {r['mean']:7.4f}  {r['worst']:7.4f}")
+    except WaveBridgeError as exc:
+        print(f"wavebridge: {exc}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        return 0
+    except OSError as exc:
+        print(f"wavebridge: {exc.filename or 'file error'}: {exc.strerror}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

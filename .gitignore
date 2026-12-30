@@ -1,0 +1,19 @@
+__pycache__/
+*.egg-info/
+dist/
+.pytest_cache/
+.venv/
+
+# licensed or bulky files that must never be committed
+POTCAR*
+*.tar
+WAVECAR*
+CHGCAR*
+CHG
+vasprun.xml
+vaspout.h5
+OUTCAR*
+*.wfn*
+*.kp*
+!tests/data/**
+tests/data/**/POTCAR*

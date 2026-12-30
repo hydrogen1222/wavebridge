@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wavebridge"
+description = "Use converged CP2K orbitals as the starting guess for VASP, and the other way round"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+dynamic = ["version"]
+
+[project.scripts]
+wavebridge = "wavebridge.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.hatch.version]
+path = "src/wavebridge/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wavebridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
