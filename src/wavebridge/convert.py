@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import gauge, vasp_files
+from . import config, gauge, potcar, vasp_files
 from .atom import find_gth
 from .constants import CP2K_BOHR, CP2K_HARTREE
 from .core import CoreFit, atomic_prior, core_radii
@@ -18,7 +18,7 @@ from .density import PairGeometry, check_layout, wrap_positions
 from .errors import WaveBridgeError
 from .inspect import kind_of
 from .linalg import lowdin, natural_orbitals, orthonormalise, orthonormaliser, real_orbitals
-from .paw import PawFit, PawTransform, fit_starts, read_partial_waves
+from .paw import PawFit, PawTransform, fit_starts, parse_partial_waves, read_partial_waves
 from .planewaves import smooth_complement, to_plane_waves
 from .symmetry import IDENTITY, find_operations, infer_mesh, map_kpoint, mesh_points, reduce_mesh, same_k, transform
 from .wavecar import KBlock, Wavecar, g_vectors, reorder, write_wavecar
@@ -331,14 +331,16 @@ def _interpolated(src: Source, geom: PairGeometry, targets, rep: Report) -> Sour
 
 
 def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nbands=None, ispin=None,
-            drop_lowest=0, gamma_only=False, cp2k_data=None, force=False) -> Report:
+            drop_lowest=0, gamma_only=False, cp2k_data=None, force=False, potcars=None) -> Report:
     rep = Report()
     system = read_system(cp2k_input, cp2k_data)
     restart = Path(restart) if restart else find_restart(system)
     if not restart.is_file():
         raise WaveBridgeError(f"{restart} does not exist")
-    setup = vasp_files.read_setup(vasp_dir) if vasp_dir else vasp_files.VaspSetup()
     out_path = _output(Path(output) if output else (Path(vasp_dir) if vasp_dir else Path.cwd()) / "WAVECAR", force)
+    if vasp_dir:
+        _provide_potcar(vasp_dir, system, potcars, rep)
+    setup = vasp_files.read_setup(vasp_dir) if vasp_dir else vasp_files.VaspSetup()
 
     # the structure that VASP will see
     cell = system.cell * CP2K_BOHR
@@ -362,7 +364,9 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
         missing = [n for n in ("POSCAR", "INCAR", "KPOINTS", "POTCAR") if vasp_dir and not (Path(vasp_dir) / n).is_file()]
         if missing:
             raise WaveBridgeError(f"{Path(vasp_dir).resolve()} has no {', '.join(missing)}. Copy the input files of the "
-                                  "VASP run into this folder first, then repeat the command")
+                                  "VASP run into this folder first, then repeat the command"
+                                  + (f". A missing POTCAR is made by itself once PBE_PATH is set in {config.config_path()}"
+                                     if "POTCAR" in missing else ""))
         raise WaveBridgeError("ENCUT is unknown: give --encut, or put ENCUT into the INCAR of the VASP folder")
     if setup.poscar:
         ops = find_operations(cell, setup.poscar.frac, setup.poscar.elements)
@@ -469,22 +473,63 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
     return rep
 
 
-NO_POTCAR = ("no POTCAR (with POSCAR) in the VASP folder. It is needed to translate the orbitals near the nuclei; "
-             "without it the guess is usually no better than starting from scratch")
+def _partial_waves(folder, system, rep):
+    """(species of the POSCAR, partial waves of each), or None with a warning."""
+    folder = Path(folder) if folder else None
+    if folder is None or not (folder / "POSCAR").is_file():
+        rep.warn("no VASP folder with a POSCAR, so the POTCAR could not be used. " + _POOR)
+        return None
+    blocks = vasp_files.read_poscar(folder / "POSCAR").blocks
+    if (folder / "POTCAR").is_file():
+        sets = read_partial_waves(folder / "POTCAR")
+    else:
+        # a finished run: its OUTCAR tells which potentials were used
+        titles = vasp_files.read_titles(folder)
+        found = potcar.collect(system, blocks, titles if len(titles) == len(blocks) else None) if _has_library(system) else None
+        if found is None:
+            rep.warn(f"there is no POTCAR in {folder.resolve()}, and PBE_PATH is not set in {config.config_path()}. " + _POOR)
+            return None
+        rep.fact("POTCAR", " ".join(p.name for p in found) + f" (from {found[0].path.parent.parent})")
+        if len(titles) != len(blocks):
+            rep.warn("the potentials were chosen by their number of electrons; if VASP used others, put its POTCAR into the folder")
+        sets = [w for p in found for w in parse_partial_waves(p.read(), p.path)]
+    if not sets:
+        rep.warn("the POTCAR is not a PAW potential. " + _POOR)
+        return None
+    if [p.element for p in sets] != blocks:
+        raise WaveBridgeError(f"the POTCAR is for {' '.join(p.element for p in sets)}, the POSCAR lists {' '.join(blocks)}")
+    return blocks, sets
+
+
+_POOR = ("It is needed to translate the orbitals near the nuclei; without it the guess is usually no better than "
+         "starting from scratch")
+
+
+def _has_library(system) -> bool:
+    return potcar.library_for(system) is not None
+
+
+def _provide_potcar(folder, system, names, rep) -> None:
+    """Write a POTCAR into a VASP folder that has none."""
+    folder = Path(folder)
+    if (folder / "POTCAR").is_file():
+        if names:
+            raise WaveBridgeError(f"{folder / 'POTCAR'} already exists; --potcar only applies to a folder without one")
+        return
+    if not (folder / "POSCAR").is_file():
+        return
+    found = potcar.collect(system, vasp_files.read_poscar(folder / "POSCAR").blocks, names)
+    if found:
+        (folder / "POTCAR").write_text("".join(p.read() for p in found), encoding="utf-8")
+        rep.fact("POTCAR", "written: " + " ".join(p.name for p in found) + f" (from {found[0].path.parent.parent})")
 
 
 def _paw_transform(folder, geom, system, rep) -> PawTransform | None:
     """PAW data of the VASP run, or None with a warning."""
-    if folder is None or not (Path(folder) / "POTCAR").is_file() or not (Path(folder) / "POSCAR").is_file():
-        rep.warn(NO_POTCAR)
+    got = _partial_waves(folder, system, rep)
+    if got is None:
         return None
-    sets = read_partial_waves(Path(folder) / "POTCAR")
-    if not sets:
-        rep.warn("the POTCAR is not a PAW potential, so the orbitals near the nuclei are not translated")
-        return None
-    order = list(dict.fromkeys(vasp_files.read_poscar(Path(folder) / "POSCAR").elements))
-    if [p.element for p in sets] != order:
-        raise WaveBridgeError(f"the POTCAR is for {' '.join(p.element for p in sets)}, the POSCAR lists {' '.join(order)}")
+    order, sets = got
     by_element = dict(zip(order, sets))
     starts, missing = [], set()
     for kind in system.kinds:
@@ -494,7 +539,7 @@ def _paw_transform(folder, geom, system, rep) -> PawTransform | None:
         starts.append(fit_starts(kind.basis, pot, by_element[kind.element]))
     if missing:
         rep.warn(f"no GTH potential found for {', '.join(sorted(missing))}: a default fitting range was used. "
-                 "Point --cp2k-data to CP2K's data folder")
+                 f"Set CP2K_DATA_DIR in {config.config_path()}")
     return PawTransform(geom, [by_element[e] for e in system.elements], [starts[k] for k in system.atom_kind])
 
 
@@ -690,7 +735,7 @@ def _core_fit(system, geom, wav, kpts, overlaps, rep):
     prior, missing = atomic_prior(system, geom, system.potential_files)
     if missing:
         rep.warn(f"no GTH potential found for {', '.join(missing)}: the orbitals near these nuclei are less accurate. "
-                 "Point --cp2k-data to CP2K's data folder")
+                 f"Set CP2K_DATA_DIR in {config.config_path()}")
     paw = _paw_transform(folder, geom, system, rep)
     if paw:
         need = 8 * len(wav.g(0)) * geom.nao
@@ -714,7 +759,7 @@ def _memory() -> float:
 
 def _vasp_order(wav, system):
     path = Path(wav.path).parent / "POSCAR"
-    return vasp_files.read_poscar(path).elements if path.is_file() else system.elements
+    return vasp_files.read_poscar(path).blocks if path.is_file() else list(dict.fromkeys(system.elements))
 
 
 def _check_electrons(system, nel, rep):

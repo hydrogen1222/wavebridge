@@ -12,6 +12,17 @@ from wavebridge.cp2k_input import read_system
 DATA = Path(__file__).parent / "data"
 
 
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """Never touch the settings of whoever runs the tests."""
+    folder = tmp_path / "home"
+    folder.mkdir()
+    monkeypatch.setenv("HOME", str(folder))
+    monkeypatch.delenv("WAVEBRIDGE_CONFIG", raising=False)
+    monkeypatch.delenv("CP2K_DATA_DIR", raising=False)
+    return folder
+
+
 @pytest.fixture
 def case(tmp_path):
     """Copy one CP2K run into a scratch folder and return its input file."""

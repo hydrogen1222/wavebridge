@@ -17,6 +17,7 @@ class Poscar:
     cell: np.ndarray  # rows, Angstrom
     elements: list[str]
     frac: np.ndarray
+    blocks: list[str]  # the element line; one POTCAR data set each
 
 
 def read_poscar(path) -> Poscar:
@@ -45,7 +46,7 @@ def read_poscar(path) -> Poscar:
     except (IndexError, ValueError) as exc:
         raise WaveBridgeError(f"cannot read {path}: {exc}") from exc
     frac = (xyz * scale) @ np.linalg.inv(cell) if cartesian else xyz
-    return Poscar(cell, [e for e, c in zip(names, counts) for _ in range(c)], frac)
+    return Poscar(cell, [e for e, c in zip(names, counts) for _ in range(c)], frac, names)
 
 
 def read_incar(path) -> dict[str, str]:
@@ -113,9 +114,23 @@ def read_potcar_header(path):
     return [tuple(x) for x in out]
 
 
-def read_core_radii(folder, elements) -> dict[str, float]:
+def read_titles(folder) -> list[str]:
+    """Names of the potentials (Li_sv, S ...) that the OUTCAR of a run lists."""
+    path = Path(folder) / "OUTCAR"
+    out = []
+    if path.is_file():
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                m = re.search(r"TITEL\s*=\s*\S+\s+(\S+)", line)
+                if m:
+                    out.append(m.group(1))
+                if i > 20000:
+                    break
+    return out
+
+
+def read_core_radii(folder, order) -> dict[str, float]:
     """RCORE of every element (Bohr) from the OUTCAR or the POTCAR header."""
-    order = list(dict.fromkeys(elements))
     for name in ("OUTCAR", "POTCAR"):
         path = Path(folder) / name
         if not path.is_file():
@@ -204,9 +219,8 @@ def read_setup(folder) -> VaspSetup:
         if out.encut is None:
             out.encut, out.source["encut"] = max(h[2] for h in header), "POTCAR (largest ENMAX)"
         if out.poscar:
-            order = list(dict.fromkeys(out.poscar.elements))
-            if len(order) == len(header):
-                out.zval = {e: h[1] for e, h in zip(order, header)}
+            if len(out.poscar.blocks) == len(header):
+                out.zval = {e: h[1] for e, h in zip(out.poscar.blocks, header)}
                 if out.nelect is None:
                     out.nelect = sum(out.zval[e] for e in out.poscar.elements)
                     out.source["nelect"] = "POTCAR"

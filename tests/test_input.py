@@ -53,7 +53,7 @@ def test_canonical_cell(case):
 def test_missing_basis_file_is_explained(case):
     inp = case("skew_gamma")
     inp.write_text(inp.read_text().replace("../BASIS_TEST", "NOWHERE"))
-    with pytest.raises(WaveBridgeError, match="CP2K_DATA_DIR"):
+    with pytest.raises(WaveBridgeError, match="wavebridge config"):
         read_system(inp)
 
 

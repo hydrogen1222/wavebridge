@@ -59,7 +59,11 @@ def _numbers(text: str) -> np.ndarray:
 def read_partial_waves(path) -> list[PartialWaves]:
     """One entry per data set of a POTCAR; empty for non-PAW potentials."""
     with open(path, encoding="utf-8", errors="replace") as f:
-        sets = [s for s in f.read().split("End of Dataset") if s.strip()]
+        return parse_partial_waves(f.read(), path)
+
+
+def parse_partial_waves(content: str, path) -> list[PartialWaves]:
+    sets = [s for s in content.split("End of Dataset") if s.strip()]
     out = []
     for text in sets:
         if "PAW radial sets" not in text:

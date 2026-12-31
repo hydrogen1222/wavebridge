@@ -16,6 +16,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Use a converged CP2K run as the starting guess for VASP, and the other way round.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
+  wavebridge config                             create ~/.wavebridge and check its paths
   wavebridge to-vasp cp2k/Li2S.inp vasp/        write vasp/WAVECAR from the CP2K run
   wavebridge to-cp2k vasp/WAVECAR cp2k/Li2S.inp write the .wfn or .kp that Li2S.inp needs
   wavebridge info vasp/WAVECAR                  what is in this file?
@@ -35,6 +36,9 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--ispin", type=int, choices=(1, 2), help="ISPIN (default: from the INCAR)")
     a.add_argument("--drop-lowest", type=int, default=0, metavar="N",
                    help="leave out the N lowest orbitals per spin (semicore states that VASP's POTCAR has frozen)")
+    a.add_argument("--potcar", nargs="+", metavar="NAME",
+                   help="potentials for a missing POTCAR, in POSCAR order, for example Li_sv S (default: same valence "
+                        "electrons as in CP2K)")
     a.add_argument("--gamma-only", action="store_true", help="write the format of vasp_gam")
 
     b = sub.add_parser("to-cp2k", help="VASP -> CP2K: write a .wfn or .kp file")
@@ -44,7 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--poscar", help="POSCAR of the VASP run (default: next to the WAVECAR)")
 
     for q in (a, b):
-        q.add_argument("--cp2k-data", metavar="DIR", help="folder with CP2K's basis set files (default: $CP2K_DATA_DIR)")
+        q.add_argument("--cp2k-data", metavar="DIR", help="folder with CP2K's basis set files (default: CP2K_DATA_DIR in ~/.wavebridge)")
         q.add_argument("-f", "--force", action="store_true", help="replace an existing output file")
 
     c = sub.add_parser("info", help="describe a WAVECAR, .wfn, .kp or .mokp file")
@@ -52,6 +56,8 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("compare", help="compare the occupied states of two WAVECAR files")
     d.add_argument("a")
     d.add_argument("b")
+    e = sub.add_parser("config", help="show or change ~/.wavebridge: CP2K's data folder and VASP's potentials")
+    e.add_argument("settings", nargs="*", metavar="NAME=VALUE", help="for example PBE_PATH=~/potpaw_PBE.64")
     return p
 
 
@@ -69,6 +75,21 @@ def _sort_paths(paths):
         else:
             raise WaveBridgeError(f"{p} does not exist")
     return folder, restart
+
+
+def _config(settings):
+    from . import config
+
+    new = not config.config_path().is_file()
+    pairs = {}
+    for text in settings:
+        name, eq, value = text.partition("=")
+        if not eq:
+            raise WaveBridgeError(f"write settings as NAME=VALUE, not {text}")
+        pairs[name.strip()] = value.strip()
+    config.save(pairs)
+    print(f"{'created' if new else 'settings in'} {config.config_path()}")
+    _table(config.check())
 
 
 def _table(rows, indent="  "):
@@ -95,13 +116,15 @@ def main(argv=None) -> int:
 
             vasp_dir, restart = _sort_paths(args.paths)
             rep = to_vasp(args.input, restart, vasp_dir, args.output, args.encut, args.nbands, args.ispin,
-                          args.drop_lowest, args.gamma_only, args.cp2k_data, args.force)
+                          args.drop_lowest, args.gamma_only, args.cp2k_data, args.force, args.potcar)
             _print_report(rep, "INCAR settings that use it:")
         elif args.command == "to-cp2k":
             from .convert import to_cp2k
 
             rep = to_cp2k(args.wavecar, args.input, args.output, args.cp2k_data, args.force, args.poscar)
             _print_report(rep, "CP2K input settings that use it:")
+        elif args.command == "config":
+            _config(args.settings)
         elif args.command == "info":
             from .inspect import describe
 

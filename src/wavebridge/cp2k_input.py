@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import config
 from .basis import BasisSet, _data_lines, read_cp2k_basis
 from .constants import CP2K_BOHR
 from .errors import WaveBridgeError
@@ -216,6 +217,8 @@ def data_directories(input_path: Path, extra=None) -> list[Path]:
     """Places where CP2K's own basis and potential files may be."""
     out = [Path(extra)] if extra else []
     out += [input_path.parent, Path.cwd()]
+    if config.folder("CP2K_DATA_DIR"):
+        out.append(config.folder("CP2K_DATA_DIR"))
     if os.environ.get("CP2K_DATA_DIR"):
         out.append(Path(os.environ["CP2K_DATA_DIR"]))
     for name in sorted(input_path.parent.glob("*.out"))[:5]:
@@ -441,8 +444,8 @@ def _read_kind(label, element, sec, basis_files, pot_files, basis_names, path, n
         raise WaveBridgeError(f"{path}: kind {label} has no BASIS_SET <name>")
     if not basis_files:
         raise WaveBridgeError(
-            f"cannot find the basis set file {' or '.join(basis_names)}. Point to CP2K's data folder with "
-            "--cp2k-data DIR or the CP2K_DATA_DIR variable, or copy the file next to the input."
+            f"cannot find the basis set file {' or '.join(basis_names)}. Tell wavebridge once where "
+            f"CP2K's data folder is: wavebridge config CP2K_DATA_DIR=/path/to/cp2k/data (saved in {config.config_path()})"
         )
     for f in basis_files:
         basis = read_cp2k_basis(f, element, basis_name)

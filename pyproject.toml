@@ -27,3 +27,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.uv]
+# rebuild after "git pull" even if this file has not changed
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]

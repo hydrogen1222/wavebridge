@@ -17,9 +17,28 @@ pip install .          # 或 uv tool install .
 
 需要 Python 3.9 以上，只依赖 numpy。
 
+更新：在仓库文件夹里运行 `git pull`，再装一次。
+
+## 配置（只做一次）
+
+```bash
+wavebridge config
+```
+
+会在家目录生成配置文件 `~/.wavebridge`，写法和 `~/.vaspkit` 一样。打开它，填两个路径：
+
+```
+CP2K_DATA_DIR = /path/to/cp2k/data        # 里面有 BASIS_MOLOPT、POTENTIAL
+PBE_PATH      = /path/to/potpaw_PBE       # 里面有 Li_sv、S 等文件夹
+```
+
+再运行一次 `wavebridge config`，路径后面显示 `ok` 就行。如果已经有 `~/.vaspkit`，`PBE_PATH` 会自动沿用，不用重复填。
+
+配好以后，VASP 文件夹里没有 `POTCAR` 时会自动生成，按价电子数挑选和 CP2K 一致的那一种（`GTH-PBE-q3` 对应 `Li_sv`）。已有的 `POTCAR` 不会被改动。要自己指定，用 `--potcar Li_sv S`，或在配置文件里写 `POTCAR_Li = Li_sv`。
+
 ## 用法
 
-**CP2K 算完，给 VASP 当初猜。** VASP 文件夹里照常放好 `POSCAR`、`INCAR`、`KPOINTS`、`POTCAR`：
+**CP2K 算完，给 VASP 当初猜。** VASP 文件夹里照常放好 `POSCAR`、`INCAR`、`KPOINTS`：
 
 ```bash
 wavebridge to-vasp cp2k/Li2S.inp vasp/
@@ -49,8 +68,8 @@ wavebridge compare a/WAVECAR b/WAVECAR
 - **结构相同。** 原子顺序、原点和晶胞取向可以不同，工具会自动对上。CP2K 做过结构或晶胞优化的话，用 `PROJECT-1.restart` 代替输入文件，它里面才是最终结构。
 - **价电子数相同。** 例如 `GTH-PBE-q3` 对 `Li_sv`。如果 CP2K 多出半芯态，可以用 `--drop-lowest N` 去掉每个自旋最低的 N 条轨道。
 - **CP2K 用 GTH 赝势。** GPW 和 GAPW 都可以，全电子（`POTENTIAL ALL`）不支持。
-- **能找到 CP2K 的基组和赝势文件。** 依次在输入文件所在目录、`$CP2K_DATA_DIR`、`.out` 里记录的数据目录中查找，也可以用 `--cp2k-data` 指定。
-- **`POTCAR` 要在 VASP 文件夹里。** 两个方向都需要。没有它也能转换，但核附近的轨道形状不对，初猜通常不比从头算好。
+- **能找到 CP2K 的基组和赝势文件。** 依次在输入文件所在目录、`~/.wavebridge`、`$CP2K_DATA_DIR`、`.out` 里记录的数据目录中查找，也可以用 `--cp2k-data` 临时指定。
+- **有 `POTCAR`。** 放在 VASP 文件夹里，或者在 `~/.wavebridge` 里配好赝势库。两个方向都需要。没有它也能转换，但核附近的轨道形状不对，初猜通常不比从头算好。
 
 不支持：非共线和自旋轨道耦合、超软赝势、CP2K 里按对称性约化过的 `.mokp`（除非 VASP 用相同的 k 网格）。
 
@@ -67,7 +86,7 @@ $$c_{n\mathbf k}(\mathbf G)=\sum_\mu C_{\mu n}(\mathbf k)\,\tilde\phi_\mu(\mathb
 
 `.kp` 存的是实空间密度矩阵 $P(\mathbf R)$，不是轨道。变换回 k 空间后，占据数为 2 的自然轨道张成占据空间，对初猜来说已经足够。CP2K 会丢掉相距太远的原子对，绝缘体可以利用占据数只能是 0 或 2 把它们补回来。
 
-`POTCAR` 只在本机读取，工具不保存也不上传其中的内容。`.gitignore` 已经排除 `POTCAR`，请不要把它提交到仓库。
+`POTCAR` 只在本机读取，工具只会把它从你的赝势库复制到你的 VASP 文件夹，不上传。`.gitignore` 已经排除 `POTCAR`，请不要把它提交到仓库。
 
 ## 实测
 
