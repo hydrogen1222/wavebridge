@@ -5,7 +5,7 @@ import pytest
 
 from wavebridge import WaveBridgeError, to_cp2k, to_vasp
 from wavebridge.cli import main
-from wavebridge.convert import Report, _geometry, load_source
+from wavebridge.convert import Report, _filled, _geometry, load_source
 from wavebridge.cp2k_files import read_wfn
 from wavebridge.cp2k_input import read_system
 from wavebridge.inspect import compare
@@ -242,3 +242,23 @@ def test_started_inside_the_vasp_folder(case, vasp_folder, monkeypatch, tmp_path
     monkeypatch.chdir(tmp_path)
     assert main(["to-vasp", str(inp)]) == 1
     assert "which VASP folder?" in capsys.readouterr().err
+
+
+def test_other_mesh_with_semicore_states(case, vasp_folder):
+    """Different k-meshes in the two codes, and Li 1s only in CP2K."""
+    inp = case("rocksalt_kpoints")
+    vasp = vasp_folder(inp, mesh=(3, 3, 3))
+    text = (vasp / "POTCAR").read_text()
+    (vasp / "POTCAR").write_text(text.replace("ZVAL   =    3.000", "ZVAL   =    1.000"))
+    facts = dict(to_vasp(inp, inp.with_name("rocksalt_kpoints-RESTART.kp"), vasp_dir=vasp).facts)
+    assert float(facts["interpolation purity"].split()[0]) > 0.9
+    assert "found to 9" in facts["semicore left out"] or "found to 100" in facts["semicore left out"]
+
+
+def test_filling_of_a_metal():
+    """The number of filled orbitals follows the density, the last one is filled partly."""
+    occupations = [np.array([1.02, 0.97, 0.9]), np.array([1.0, 0.8, 0.1])]
+    weights = np.array([0.25, 0.75])
+    filled = _filled(occupations, weights, 1.6)
+    assert [f.tolist() for f in filled] == [[1, 1, 1], pytest.approx([1, (1.6 - 1.5) / 0.75, 0])]
+    assert sum(w * f.sum() for w, f in zip(weights, filled)) == pytest.approx(1.6)

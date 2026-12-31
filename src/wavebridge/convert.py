@@ -131,6 +131,8 @@ class Source:
     mesh: tuple  # (size, shift) of the full mesh
     kind: str
     weights: np.ndarray | None = None  # None: all equal
+    #: P(R) as it is in a .kp file, per spin and class of cells, scaled to occupations 0 ... 1
+    classes: list | None = None
 
 
 def find_restart(system: Cp2kSystem) -> Path:
@@ -265,12 +267,13 @@ def _load_kp(system, path, kmesh, rep) -> tuple[Source, PairGeometry]:
             keep = [np.maximum(n / full, 0) for _, n in raw]
         else:
             count = sum(w * n.sum() for w, (_, n) in zip(mesh.weights, raw)) / full
-            keep = _filled([n for _, n in raw], mesh.weights, round(count))
+            keep = _filled([n / full for _, n in raw], mesh.weights, count)
         coef.append([c[:, n > 1e-3] for (c, _), n in zip(raw, keep)])
         occ.append([np.minimum(n[n > 1e-3], 1) for n in keep])
     if not found.all():
         rep.fact("blocks not in .kp file", f"{100 * (~found).mean():.1f} %, restored by filling whole orbitals")
-    return Source(kpts, coef, None, occ, (mesh.size, tuple(mesh.shift)), "k-point density matrix (.kp)", mesh.weights), geom
+    return Source(kpts, coef, None, occ, (mesh.size, tuple(mesh.shift)), "k-point density matrix (.kp)", mesh.weights,
+                  [t / full for t in folded]), geom
 
 
 def _filled(occupations, weights, count) -> list[np.ndarray]:
@@ -278,47 +281,66 @@ def _filled(occupations, weights, count) -> list[np.ndarray]:
 
     CP2K drops P(R) for atoms too far apart to overlap, which blurs the
     occupations, but hardly turns the space of the occupied orbitals (1e-4 or
-    less, below the difference between the GTH and PAW methods).
+    less, below the difference between the GTH and PAW methods). In a metal
+    the number of filled orbitals may differ from k-point to k-point; the last
+    one is filled partly.
     """
+    if abs(count - round(count)) < 0.02:
+        count = round(count)
     size = [len(n) for n in occupations]
     order = np.argsort(-np.concatenate(occupations), kind="stable")
-    filled = np.cumsum(np.repeat(weights, size)[order])
+    w = np.repeat(weights, size)[order]
     out = np.zeros(len(order))
-    out[order] = filled <= count + 1e-6
+    out[order] = np.clip((count - (np.cumsum(w) - w)) / w, 0, 1)
     return np.split(out, np.cumsum(size)[:-1])
 
 
-def _interpolated(src: Source, geom: PairGeometry, targets, rep: Report) -> Source:
+def _star_weights(kpts, setup, ops) -> np.ndarray:
+    """Share of the full mesh that every (irreducible) k-point stands for."""
+    equal = np.full(len(kpts), 1 / len(kpts))
+    try:
+        points = mesh_points(*(setup.mesh or infer_mesh(kpts)))
+    except WaveBridgeError:
+        return equal
+    hits = map_kpoints(points, kpts, ops)
+    if any(h is None for h in hits):
+        return equal
+    count = np.bincount([h[0] for h in hits], minlength=len(kpts))
+    return count / len(points) if count.all() else equal
+
+
+def _interpolated(src: Source, geom: PairGeometry, targets, weights, rep: Report) -> Source:
     """Orbitals at k-points that the CP2K run did not have, through P(R)."""
     mesh = Mesh(*src.mesh)
-    hits = map_kpoints(mesh.points[mesh.half], src.kpts, [IDENTITY])
-    if any(h is None for h in hits):
-        raise WaveBridgeError(
-            "the k-points in the CP2K file are reduced by symmetry; run CP2K with SYMMETRY OFF "
-            "in &KPOINTS, or use the same k-mesh in VASP"
-        )
+    classes = src.classes
+    if classes is None:
+        hits = map_kpoints(mesh.points[mesh.half], src.kpts, [IDENTITY])
+        if any(h is None for h in hits):
+            raise WaveBridgeError(
+                "the k-points in the CP2K file are reduced by symmetry; run CP2K with SYMMETRY OFF "
+                "in &KPOINTS, or use the same k-mesh in VASP"
+            )
+        classes = []
+        for per_c, per_o in zip(src.coef, src.occ):
+            p = np.array([geom.pack(q.conj() if rev else q) for q, rev in
+                          (((per_c[i] * per_o[i]) @ per_c[i].conj().T, rev) for i, _, rev in hits)])
+            classes.append(mesh.to_classes(mesh.unfold(p)))
     s_new = geom.overlap(targets)
     coef, occ = [], []
     purity = 1.0
-    for per_c, per_o in zip(src.coef, src.occ):
-        p = np.array([geom.pack(q.conj() if rev else q) for q, rev in
-                      (((per_c[i] * per_o[i]) @ per_c[i].conj().T, rev) for i, _, rev in hits)])
-        nocc = round(float(sum(w * per_o[i].sum() for w, (i, _, _) in zip(mesh.weights, hits))))
-        classes = mesh.to_classes(mesh.unfold(p))
-        cs, os_ = [], []
-        for v, s in zip(geom.interpolate(classes, mesh, targets), s_new):
-            c, n = natural_orbitals(geom.unpack(v), s)
-            purity = min(purity, float(n[:nocc].mean()))
-            cs.append(c[:, :nocc])
-            os_.append(np.ones(nocc))
-        coef.append(cs)
-        occ.append(os_)
+    source = src.weights if src.weights is not None else np.full(len(src.kpts), 1 / len(src.kpts))
+    for t, per_o in zip(classes, src.occ):
+        raw = [natural_orbitals(geom.unpack(v), s) for v, s in zip(geom.interpolate(t, mesh, targets), s_new)]
+        filled = _filled([n for _, n in raw], weights, sum(w * o.sum() for w, o in zip(source, per_o)))
+        purity = min(purity, *(float(np.minimum(n[x > 0.5], 1).mean()) for (_, n), x in zip(raw, filled) if (x > 0.5).any()))
+        coef.append([c[:, x > 1e-3] for (c, _), x in zip(raw, filled)])
+        occ.append([x[x > 1e-3] for x in filled])
     text = f"the CP2K run has a {'x'.join(map(str, mesh.size))} k-mesh; orbitals at other k-points are interpolated"
     if purity < 0.9:
         text += f", and badly so (purity {purity:.2f}). Expect little help from this guess: use the same mesh in both codes"
     rep.warn(text)
     rep.fact("interpolation purity", f"{purity:.3f} (1 is perfect)")
-    return Source(np.asarray(targets), coef, None, occ, src.mesh, src.kind)
+    return Source(np.asarray(targets), coef, None, occ, src.mesh, src.kind, weights)
 
 
 # -- CP2K -> VASP --------------------------------------------------------------
@@ -386,7 +408,7 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
     # crystal symmetry may swap the sublattices of a magnetic structure, +k/-k never does
     hits = map_kpoints(kpts, src.kpts, ops if ispin == 1 else [IDENTITY])
     if any(h is None for h in hits):
-        src = _interpolated(src, geom, kpts, rep)
+        src = _interpolated(src, geom, kpts, _star_weights(kpts, setup, ops), rep)
         hits = map_kpoints(kpts, src.kpts, [IDENTITY])
 
     if moved or strained:
@@ -594,7 +616,8 @@ def _match_spin(src: Source, ispin: int, geom, rep) -> Source:
         return src
     if ispin == 2:
         rep.warn("CP2K ran without spin polarisation: both spin channels start equal, so VASP starts non-magnetic")
-        return replace(src, coef=src.coef * 2, eig=src.eig * 2 if src.eig else None, occ=src.occ * 2)
+        return replace(src, coef=src.coef * 2, eig=src.eig * 2 if src.eig else None, occ=src.occ * 2,
+                       classes=src.classes * 2 if src.classes else None)
     rep.warn("CP2K ran spin-polarised, ISPIN = 1 asks for an average: the magnetisation is lost")
     coef, occ = [], []
     for i, s in enumerate(geom.overlap(src.kpts)):
@@ -603,7 +626,7 @@ def _match_spin(src: Source, ispin: int, geom, rep) -> Source:
         use = n > 1e-6
         coef.append(c[:, use])
         occ.append(np.clip(n[use], 0, 1))
-    return replace(src, coef=[coef], eig=None, occ=[occ])
+    return replace(src, coef=[coef], eig=None, occ=[occ], classes=[sum(src.classes) / 2] if src.classes else None)
 
 
 def _electrons(src: Source) -> float:
