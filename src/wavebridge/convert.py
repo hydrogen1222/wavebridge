@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, gauge, potcar, vasp_files
+from . import config, gauge, potcar, semicore, vasp_files
 from .atom import find_gth
 from .constants import CP2K_BOHR, CP2K_HARTREE
 from .core import CoreFit, atomic_prior, core_radii
@@ -373,6 +373,10 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
     if gamma_only and (len(kpts) > 1 or np.abs(kpts).max() > 1e-9):
         raise WaveBridgeError("--gamma-only is for vasp_gam, which has the Gamma point only")
 
+    # compare the valence electrons before the long part starts
+    differ = {} if drop_lowest else semicore.surplus(system, setup.zval)
+    extra = semicore.shells(system, differ)
+
     rep.progress(f"reading {restart.name} ({restart.stat().st_size / 1e6:.0f} MB)")
     src, geom = load_source(system, restart, rep)
     rep.fact("source", f"{restart.name}: {src.kind}")
@@ -390,17 +394,24 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
         overlaps = geom.overlap(src.kpts)
         src.coef = [[orthonormalise(c, o, s) for c, o, s in zip(cs, os_, overlaps)] for cs, os_ in zip(src.coef, src.occ)]
 
+    if extra:
+        core = semicore.orbitals(system, geom, extra)
+        c, e, o, clear = semicore.leave_out(core, src.coef, src.eig, src.occ, geom.overlap(src.kpts))
+        if clear < 0.7:
+            raise WaveBridgeError(f"the two codes treat different electrons as valence ({semicore.explain(differ)}), and the "
+                                  "surplus orbitals of CP2K could not be told apart from the others. Choose potentials with "
+                                  "the same number of valence electrons in both codes")
+        src = replace(src, coef=c, eig=e, occ=o)
+        names = ", ".join(dict.fromkeys(f"{system.kinds[i].element} {'+'.join(x)}" for i, x in extra.items()))
+        rep.fact("semicore left out", f"{names}: {core.shape[1]} orbitals, found to {100 * clear:.1f} % ({semicore.explain(differ)})")
     nel = _electrons(src)
     if drop_lowest:
         src = _drop(src, drop_lowest)
         nel -= drop_lowest * 2
     if setup.nelect and abs(nel - setup.nelect) > 0.01:
-        extra = nel - setup.nelect
-        hint = "Choose potentials with the same number of valence electrons in both codes"
-        if extra > 0 and abs(extra / 2 - round(extra / 2)) < 0.01:
-            hint += f", or leave out CP2K's semicore states with --drop-lowest {round(extra / 2)}"
         raise WaveBridgeError(
-            f"CP2K has {nel:g} valence electrons, VASP expects {setup.nelect:g} ({setup.source.get('nelect')}). {hint}."
+            f"CP2K has {nel:g} valence electrons, VASP expects {setup.nelect:g} ({setup.source.get('nelect')}). Choose "
+            "potentials with the same number of valence electrons in both codes, and the same total charge."
         )
 
     natom = system.natom

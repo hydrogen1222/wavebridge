@@ -66,7 +66,7 @@ wavebridge compare a/WAVECAR b/WAVECAR
 ## 使用前要满足的条件
 
 - **结构相同。** 原子顺序、原点和晶胞取向可以不同，工具会自动对上。CP2K 做过结构或晶胞优化的话，用 `PROJECT-1.restart` 代替输入文件，它里面才是最终结构。
-- **价电子数相同。** 例如 `GTH-PBE-q3` 对 `Li_sv`。如果 CP2K 多出半芯态，可以用 `--drop-lowest N` 去掉每个自旋最低的 N 条轨道。
+- **价电子数相同。** 例如 `GTH-PBE-q3` 对 `Li_sv`。CP2K → VASP 时，如果 CP2K 多算了半芯态（例如 Mg 在 CP2K 是 10 个电子，在 `POTCAR` 里是 2 个），工具会按自由原子的轨道认出它们并去掉，不用自己处理。反过来 VASP 的价电子更多时不行，因为 CP2K 的文件里没有那些轨道。
 - **CP2K 用 GTH 赝势。** GPW 和 GAPW 都可以，全电子（`POTENTIAL ALL`）不支持。
 - **能找到 CP2K 的基组和赝势文件。** 依次在输入文件所在目录、`~/.wavebridge`、`$CP2K_DATA_DIR`、`.out` 里记录的数据目录中查找，也可以用 `--cp2k-data` 临时指定。
 - **有 `POTCAR`。** 放在 VASP 文件夹里，或者在 `~/.wavebridge` 里配好赝势库。两个方向都需要。没有它也能转换，但核附近的轨道形状不对，初猜通常不比从头算好。

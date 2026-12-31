@@ -102,7 +102,7 @@ def choose(library: Path, element: str, zval: int | None, wanted: str | None = N
     if not fits:
         have = ", ".join(f"{p.name} ({p.zval:g})" for p in everything)
         raise WaveBridgeError(f"CP2K treats {zval} electrons of {element} as valence, but no potential in {library} does: "
-                              f"{have}. Pick one with --potcar and see --drop-lowest, or use another potential in CP2K")
+                              f"{have}. Pick one with --potcar: semicore states that only CP2K has are left out by themselves")
 
     def rank(p):
         end = p.name[len(element):]

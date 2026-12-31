@@ -68,9 +68,10 @@ def test_choice_of_potentials(case, library):
     inp = case("skew_gamma")
     root, vasp = library(inp)
     config.save({"PBE_PATH": str(root), "POTCAR_Li": "Li"})
-    with pytest.raises(WaveBridgeError, match="valence electrons"):  # Li has one electron, CP2K three
-        to_vasp(inp, vasp_dir=vasp)
+    rep = to_vasp(inp, vasp_dir=vasp)  # Li has one electron, CP2K three
+    assert "Li: CP2K 3, VASP 1" in dict(rep.facts)["semicore left out"]
     (vasp / "POTCAR").unlink()
+    (vasp / "WAVECAR").unlink()
     with pytest.raises(WaveBridgeError, match="order of the POSCAR"):
         to_vasp(inp, vasp_dir=vasp, potcars=["H", "Li_sv"])
     rep = to_vasp(inp, vasp_dir=vasp, potcars=["Li_sv", "H_h"])

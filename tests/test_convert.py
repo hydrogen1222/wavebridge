@@ -140,7 +140,8 @@ def test_refuses_what_cannot_work(case, vasp_folder, tmp_path):
         to_vasp(inp, vasp_dir=vasp, nbands=2, force=True)
     potcar = (vasp / "POTCAR").read_text()
     (vasp / "POTCAR").write_text(potcar.replace("ZVAL   =    3.000", "ZVAL   =    1.000"))
-    with pytest.raises(WaveBridgeError, match="--drop-lowest 2"):
+    (vasp / "POTCAR").write_text(potcar.replace("ZVAL   =    3.000", "ZVAL   =    4.000"))
+    with pytest.raises(WaveBridgeError, match="Li: CP2K 3, VASP 4"):
         to_vasp(inp, vasp_dir=vasp, force=True)
     (vasp / "POTCAR").write_text(potcar)
     text = inp.read_text()
@@ -153,6 +154,29 @@ def test_refuses_what_cannot_work(case, vasp_folder, tmp_path):
     inp.write_text(text.replace("GTH-PBE-q1", "ALL"))
     with pytest.raises(WaveBridgeError, match="all-electron"):
         to_vasp(inp, vasp_dir=vasp, force=True)
+
+
+@pytest.mark.parametrize("name, mesh", [("skew_gamma", (1, 1, 1)), ("rocksalt_kpoints", (2, 2, 2))])
+def test_semicore_states_are_left_out(case, vasp_folder, name, mesh, tmp_path):
+    """Li with one valence electron in VASP and three in CP2K."""
+    inp = case(name)
+    vasp = vasp_folder(inp, mesh=mesh, style="Monkhorst" if mesh != (1, 1, 1) else "Gamma")
+    text = (vasp / "POTCAR").read_text()
+    (vasp / "POTCAR").write_text(text.replace("ZVAL   =    3.000", "ZVAL   =    1.000"))
+    n = read_system(inp).elements.count("Li")
+    folder = inp.parent
+    # orbitals with energies: the same as leaving out the lowest ones
+    energies = next(iter([*folder.glob("*.mokp"), *folder.glob("*.wfn")]))
+    rep = to_vasp(inp, energies, vasp_dir=vasp, output=tmp_path / "auto")
+    assert dict(rep.facts)["semicore left out"].startswith(f"Li s: {n} orbitals")
+    to_vasp(inp, energies, vasp_dir=vasp, output=tmp_path / "lowest", drop_lowest=n)
+    results = [tmp_path / "lowest"]
+    if name == "rocksalt_kpoints":  # a density matrix has no energies
+        to_vasp(inp, folder / f"{name}-RESTART.kp", vasp_dir=vasp, output=tmp_path / "density")
+        results.append(tmp_path / "density")
+    for other in results:
+        for r in compare(tmp_path / "auto", other):
+            assert r["worst"] > 0.995
 
 
 def test_missing_vasp_files_are_named(case, vasp_folder):
