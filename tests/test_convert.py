@@ -155,6 +155,15 @@ def test_refuses_what_cannot_work(case, vasp_folder, tmp_path):
         to_vasp(inp, vasp_dir=vasp, force=True)
 
 
+def test_missing_vasp_files_are_named(case, vasp_folder):
+    inp = case("skew_gamma")
+    vasp = vasp_folder(inp)
+    (vasp / "POTCAR").unlink()
+    (vasp / "INCAR").write_text("ISTART = 1\n")
+    with pytest.raises(WaveBridgeError, match="has no POTCAR"):
+        to_vasp(inp, vasp_dir=vasp)
+
+
 def test_small_displacements_are_followed(case, vasp_folder):
     inp = case("skew_gamma")
     vasp = vasp_folder(inp)

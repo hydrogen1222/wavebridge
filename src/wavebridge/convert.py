@@ -359,6 +359,10 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
 
     encut = encut or setup.encut
     if not encut:
+        missing = [n for n in ("POSCAR", "INCAR", "KPOINTS", "POTCAR") if vasp_dir and not (Path(vasp_dir) / n).is_file()]
+        if missing:
+            raise WaveBridgeError(f"{Path(vasp_dir).resolve()} has no {', '.join(missing)}. Copy the input files of the "
+                                  "VASP run into this folder first, then repeat the command")
         raise WaveBridgeError("ENCUT is unknown: give --encut, or put ENCUT into the INCAR of the VASP folder")
     if setup.poscar:
         ops = find_operations(cell, setup.poscar.frac, setup.poscar.elements)
