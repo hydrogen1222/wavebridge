@@ -200,13 +200,13 @@ class PairGeometry:
         return out, found > 0.999
 
     def complete_density(self, pk, sk, kpts, mesh, found, nocc: int, maxocc: float, weights,
-                         steps=200, tol=1e-9):
+                         steps=200, tol=1e-7):
         """Fill in blocks that the .kp file does not contain.
 
         CP2K drops P(R) for atoms too far apart to overlap. With integer
         occupations P(k) S(k) is maxocc times a projector of rank nocc, which
-        fixes the missing blocks: project, refill, repeat. `weights` allow for
-        a mesh from which -k was left out.
+        fixes the missing blocks: project, refill, repeat (with Anderson
+        mixing). `weights` allow for a mesh from which -k was left out.
         Returns (P(k), last change relative to maxocc).
         """
         cells = class_cells(mesh)
@@ -214,10 +214,21 @@ class PairGeometry:
         if not lost:
             return pk, 0.0
         kpts = np.asarray(kpts)
-        base, change = pk, np.inf
-        cur = [p.copy() for p in pk]
         phases = [np.exp(1j * TWO_PI * (kpts @ c)) for c, _ in lost]
         ells = [cholesky(s) for s in sk]
+        where = [np.nonzero(mask) for _, mask in lost]
+        ends = np.cumsum([0] + [len(w[0]) for w in where])
+        x = np.zeros(ends[-1])  # the missing elements of P(R)
+
+        def refill():
+            new = [p.copy() for p in pk]
+            for at, lo, hi, ph in zip(where, ends, ends[1:], phases):
+                for p, f in zip(new, ph):
+                    p[at] += f * x[lo:hi]
+            return new
+
+        xs, rs, change = [], [], np.inf
+        cur = refill()
         for _ in range(steps):
             proj = []
             for p, ell in zip(cur, ells):
@@ -225,13 +236,19 @@ class PairGeometry:
                 _, u = np.linalg.eigh((a + a.conj().T) / 2)
                 c = np.linalg.solve(ell.conj().T, u[:, -nocc:])
                 proj.append(maxocc * c @ c.conj().T)
-            new = [p.copy() for p in base]
-            for (_, mask), ph in zip(lost, phases):
-                pr = sum((w * f.conjugate() * p).real for w, f, p in zip(weights, ph, proj)) * mask
-                for p, f in zip(new, ph):
-                    p += f * pr
-            change = max(np.abs(a - b).max() for a, b in zip(new, cur)) / maxocc
-            cur = new
+            res = np.concatenate([sum((w * f.conjugate() * p[at]).real for w, f, p in zip(weights, ph, proj))
+                                  for at, ph in zip(where, phases)]) - x
+            last, change = change, np.abs(res).max() / maxocc
+            if change > 2 * last:  # the extrapolation went astray: forget the history
+                xs, rs = [], []
+            xs, rs = (xs + [x])[-6:], (rs + [res])[-6:]
+            x = x + res
+            if len(rs) > 1 and change > tol:
+                dr = np.array([res - r for r in rs[:-1]])
+                dx = np.array([xs[-1] - y for y in xs[:-1]])
+                gamma = np.linalg.lstsq(dr @ dr.T, dr @ res, rcond=1e-12)[0]
+                x = x - gamma @ (dx + dr)
+            cur = refill()
             if change < tol:
                 break
         return cur, float(change)

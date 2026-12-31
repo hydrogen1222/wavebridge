@@ -9,6 +9,12 @@ import sys
 from . import __version__
 from .errors import WaveBridgeError
 
+# Most matrices are small: on a many-core machine numpy would lose time by
+# handing them to all cores. Set OMP_NUM_THREADS to choose another number.
+if "OMP_NUM_THREADS" not in os.environ:
+    for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(_name, str(min(4, os.cpu_count() or 1)))
+
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
