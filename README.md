@@ -44,7 +44,7 @@ PBE_PATH      = /path/to/potpaw_PBE       # 里面有 Li_sv、S 等文件夹
 wavebridge to-vasp cp2k/Li2S.inp vasp/
 ```
 
-会生成 `vasp/WAVECAR`。然后在 `INCAR` 里写 `ISTART = 1`、`ICHARG = 0`，正常提交。
+会生成 `vasp/WAVECAR`。如果人已经在 VASP 文件夹里，后面的 `vasp/` 可以省略。第一个参数是 CP2K 的输入文件，不是 `.kp` 或 `.wfn`，波函数文件会自动找。然后在 `INCAR` 里写 `ISTART = 1`、`ICHARG = 0`，正常提交。
 
 **VASP 算完，给 CP2K 当初猜：**
 

@@ -205,3 +205,16 @@ def test_command_line(case, vasp_folder, capsys):
     assert main(["info", str(vasp / "WAVECAR"), str(inp.with_name("skew_gamma-RESTART.wfn"))]) == 0
     assert main(["compare", str(vasp / "WAVECAR"), str(vasp / "WAVECAR")]) == 0
     assert "1.0000" in capsys.readouterr().out
+
+
+def test_started_inside_the_vasp_folder(case, vasp_folder, monkeypatch, tmp_path, capsys):
+    inp = case("skew_gamma")
+    vasp = vasp_folder(inp)
+    monkeypatch.chdir(vasp)
+    assert main(["to-vasp", str(inp)]) == 0
+    assert (vasp / "WAVECAR").is_file()
+    assert main(["to-vasp", str(inp.with_name("skew_gamma-RESTART.wfn"))]) == 1
+    assert "give the CP2K input instead (" in capsys.readouterr().err
+    monkeypatch.chdir(tmp_path)
+    assert main(["to-vasp", str(inp)]) == 1
+    assert "which VASP folder?" in capsys.readouterr().err

@@ -369,6 +369,10 @@ def _read_kpoints(dft: Section, path):
 
 def read_system(path, data_dir=None, need_basis=True) -> Cp2kSystem:
     path = Path(path)
+    if re.search(r"\.(wfn|kp|mokp)(\.bak-\d+)?$", path.name):
+        inputs = sorted(p.name for p in path.parent.glob("*.inp"))
+        raise WaveBridgeError(f"{path.name} is a wavefunction file; give the CP2K input instead"
+                              + (f" ({', '.join(inputs)})" if inputs else "") + ". The wavefunction file next to it is found by itself")
     root = parse_sections(path)
     force = root.sub("FORCE_EVAL")
     dft, subsys = force.sub("DFT"), force.sub("SUBSYS")

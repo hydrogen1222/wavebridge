@@ -367,6 +367,9 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
                                   "VASP run into this folder first, then repeat the command"
                                   + (f". A missing POTCAR is made by itself once PBE_PATH is set in {config.config_path()}"
                                      if "POTCAR" in missing else ""))
+        if not vasp_dir:
+            raise WaveBridgeError("which VASP folder? Run this inside the folder with POSCAR, INCAR, KPOINTS and POTCAR, "
+                                  f"or name it: wavebridge to-vasp {cp2k_input} VASP_FOLDER")
         raise WaveBridgeError("ENCUT is unknown: give --encut, or put ENCUT into the INCAR of the VASP folder")
     if setup.poscar:
         ops = find_operations(cell, setup.poscar.frac, setup.poscar.elements)

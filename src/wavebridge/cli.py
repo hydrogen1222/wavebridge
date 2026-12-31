@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     a = sub.add_parser("to-vasp", help="CP2K -> VASP: write a WAVECAR")
     a.add_argument("input", help="CP2K input (or PROJECT-1.restart after an optimisation)")
     a.add_argument("paths", nargs="*", metavar="VASP_DIR | FILE",
-                   help="folder with POSCAR, INCAR, KPOINTS, POTCAR (WAVECAR goes there), and if it is not found "
+                   help="folder with POSCAR, INCAR, KPOINTS, POTCAR (WAVECAR goes there; default: this folder), and if it is not found "
                         "by itself the CP2K file: .wfn, .kp or .mokp")
     a.add_argument("-o", "--output", help="write to this file instead of VASP_DIR/WAVECAR")
     a.add_argument("--encut", type=float, help="ENCUT in eV (default: from the VASP folder)")
@@ -80,6 +80,8 @@ def _sort_paths(paths):
             restart = p
         else:
             raise WaveBridgeError(f"{p} does not exist")
+    if folder is None and any(os.path.isfile(n) for n in ("POSCAR", "INCAR", "POTCAR")):
+        folder = "."  # started inside the VASP folder
     return folder, restart
 
 
