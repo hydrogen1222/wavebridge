@@ -4,10 +4,14 @@ import numpy as np
 import pytest
 
 from wavebridge import WaveBridgeError
-from wavebridge.convert import Report, _geometry, _load_kp, _load_mokp, _system_mesh
+from wavebridge.convert import Report, _filled, _geometry, _load_kp, _load_mokp, _system_mesh
 from wavebridge.cp2k_files import KpReader, _floats, read_mokp, read_wfn, write_kp, write_wfn
 from wavebridge.cp2k_input import read_system
+from wavebridge.density import KpData
 from wavebridge.fortran import FortranReader, FortranWriter
+from wavebridge.linalg import natural_orbitals
+from wavebridge.mesh import Mesh
+from wavebridge.symmetry import IDENTITY, map_kpoints
 from wavebridge.wavecar import KBlock, Wavecar, expand_half, g_vectors, write_wavecar
 
 
@@ -52,11 +56,15 @@ def test_written_kp_matches_cp2k(case, tmp_path):
     system = read_system(case("rocksalt_kpoints"))
     folder = system.path.parent
     src, geom = _load_mokp(system, folder / "rocksalt_kpoints-1_0.mokp", _system_mesh(system), Report())
-    pk = [2 * (c * o) @ c.conj().T for c, o in zip(src.coef[0], src.occ[0])]
+    mesh = Mesh(*src.mesh)
+    hits = map_kpoints(mesh.points[mesh.half], src.kpts, [IDENTITY])
+    pk = [2 * (src.coef[0][i] * src.occ[0][i]) @ src.coef[0][i].conj().T for i, _, _ in hits]
+    pk = np.array([geom.pack(p.conj() if rev else p) for p, (_, _, rev) in zip(pk, hits)])
+    classes = mesh.to_classes(mesh.unfold(pk))
     cells = geom.kp_images()
     with KpReader(folder / "rocksalt_kpoints-RESTART.kp") as f:
         layout, theirs = f.layout, {tuple(c): m for _, c, m in f.images()}
-    write_kp(tmp_path / "mine.kp", layout, cells, lambda s, i: geom.kp_matrix(cells[i], src.kpts, src.weights, pk), 1)
+    write_kp(tmp_path / "mine.kp", layout, cells, lambda s, i: geom.kp_matrix(cells[i], classes, mesh), 1)
     with KpReader(tmp_path / "mine.kp") as f:
         mine = {tuple(c): m for _, c, m in f.images()}
     assert set(theirs) <= set(mine)
@@ -122,3 +130,41 @@ def test_damaged_files(case, tmp_path):
     (tmp_path / "cut.mokp").write_text("\n".join(text[:100]))
     with pytest.raises(WaveBridgeError, match="incomplete"):
         read_mokp(tmp_path / "cut.mokp")
+
+
+@pytest.mark.parametrize("size, shift", [((3, 2, 4), (0, 0, 0)), ((2, 2, 1), (0.25, 0.25, 0)), ((1, 5, 2), (0, 0.1, 0.25))])
+def test_mesh_transform(size, shift):
+    """Against the plain sum over cells, also for cells outside the first period."""
+    rng = np.random.default_rng(3)
+    mesh = Mesh(size, shift)
+    cells = rng.integers(-6, 7, (40, 3))
+    p = rng.normal(size=(40, 7))
+    folded = np.zeros((mesh.count, 7), complex)
+    np.add.at(folded, mesh.class_of(cells), mesh.phase(cells)[:, None] * p)
+    direct = np.exp(2j * np.pi * (mesh.points @ cells.T)) @ p
+    assert np.allclose(mesh.to_k(folded), direct)
+    assert np.allclose(mesh.to_classes(direct), folded)
+    assert np.allclose(mesh.unfold(direct[mesh.half]), direct)
+    assert mesh.weights.sum() == pytest.approx(1)
+
+
+def test_missing_blocks_hardly_matter(case):
+    """Drop distant blocks as CP2K does on dense meshes; the occupied space stays."""
+    system = read_system(case("rocksalt_kpoints"))
+    folder = system.path.parent
+    exact, geom = _load_kp(system, folder / "rocksalt_kpoints-RESTART.kp", _system_mesh(system), Report())
+    kp = KpData.read(folder / "rocksalt_kpoints-RESTART.kp", geom)
+    a, b = geom.pairs
+    for i, c in enumerate(kp.cells):
+        d = np.linalg.norm(geom.delta[a, b] + (c * geom.sign[:, None]) @ geom.cell, axis=1)
+        kp.data[:, i, (d > 7.0)[geom.pair_of]] = 0
+    mesh = Mesh(*exact.mesh)
+    classes, found = geom.fold(kp, mesh)
+    assert 0.05 < (~found).mean() < 0.5
+    s = geom.overlap(exact.kpts)
+    raw = [natural_orbitals(geom.unpack(p), x) for p, x in zip(mesh.to_k(classes[0])[mesh.half], s)]
+    filled = _filled([n for _, n in raw], mesh.weights, system.nelectron // 2)
+    for (c, _), n, ref, x in zip(raw, filled, exact.coef[0], s):
+        assert n.sum() == system.nelectron // 2
+        ref = ref[:, : system.nelectron // 2]
+        assert np.linalg.svd(ref.conj().T @ x @ c[:, n > 0], compute_uv=False).min() > 0.99

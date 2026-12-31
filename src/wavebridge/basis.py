@@ -39,8 +39,13 @@ class BasisSet:
     def min_exp(self) -> float:
         return min(float(st.exps.min()) for st in self.sets)
 
+    @property
+    def momenta(self) -> np.ndarray:
+        """l of every function."""
+        return np.concatenate([[s.l] * (2 * s.l + 1) for st in self.sets for s in st.shells])
+
     def fourier(self, q: np.ndarray) -> np.ndarray:
-        """Integral of exp(-i q.r) phi(r) for a function at the origin; (nq, nao)."""
+        """Integral of exp(-i q.r) phi(r) for a function at the origin, without the factor (-i)^l; (nq, nao)."""
         q2 = np.einsum("ij,ij->i", q, q)
         lmax = max(s.l for st in self.sets for s in st.shells)
         ylm = [solid_harmonics(l, q) for l in range(lmax + 1)]
@@ -49,7 +54,7 @@ class BasisSet:
             gauss = np.exp(-q2[:, None] / (4 * st.exps)) * (pi / st.exps) ** 1.5
             for s in st.shells:
                 radial = gauss @ (s.coefs * (2 * st.exps) ** (-s.l))
-                cols.append((-1j) ** s.l * radial[:, None] * ylm[s.l])
+                cols.append(radial[:, None] * ylm[s.l])
         return np.concatenate(cols, axis=1)
 
 

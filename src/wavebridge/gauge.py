@@ -39,14 +39,15 @@ def candidates(system: Cp2kSystem, limit=256):
     """Geometries for every possible choice, the most likely one first."""
     base, _ = wrap_positions(system.positions, system.cell)
     groups, frac = _groups(system)
+    here = PairGeometry(system.cell, base, system.atom_basis)
     n = 0
     combos = sorted(product((0, 1), repeat=min(len(groups), 12)), key=sum)
     for flips in combos:
-        pos = base.copy()
+        move = np.zeros(base.shape, int)
         for flip, members in zip(flips, groups):
             for a, x in members if flip else ():
-                pos[a] += system.cell[x] * (1 if frac[a, x] < 0 else -1)
-        yield PairGeometry(system.cell, pos, system.atom_basis)
+                move[a, x] += 1 if frac[a, x] < 0 else -1
+        yield here.moved(move) if move.any() else here
         n += 1
         if n >= limit:
             return

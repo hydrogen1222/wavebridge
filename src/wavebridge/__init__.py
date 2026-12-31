@@ -1,6 +1,6 @@
 """wavebridge: hand CP2K and VASP wavefunctions to each other as initial guesses."""
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 from .errors import WaveBridgeError
 

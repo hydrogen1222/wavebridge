@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -12,15 +13,16 @@ from . import config, gauge, potcar, vasp_files
 from .atom import find_gth
 from .constants import CP2K_BOHR, CP2K_HARTREE
 from .core import CoreFit, atomic_prior, core_radii
-from .cp2k_files import KpReader, ShellLayout, WfnFile, WfnSpin, read_mokp, read_wfn, write_kp, write_wfn
+from .cp2k_files import ShellLayout, WfnFile, WfnSpin, read_mokp, read_wfn, write_kp, write_wfn
 from .cp2k_input import Cp2kSystem, KPointMesh, read_system
-from .density import PairGeometry, check_layout, wrap_positions
+from .density import KpData, PairGeometry, check_layout, wrap_positions
 from .errors import WaveBridgeError
 from .inspect import kind_of
 from .linalg import lowdin, natural_orbitals, orthonormalise, orthonormaliser, real_orbitals
-from .paw import PawFit, PawTransform, fit_starts, parse_partial_waves, read_partial_waves
+from .mesh import Mesh
+from .paw import PawFit, PawTransform, fit_starts, is_real, parse_partial_waves, read_partial_waves
 from .planewaves import smooth_complement, to_plane_waves
-from .symmetry import IDENTITY, find_operations, infer_mesh, map_kpoint, mesh_points, reduce_mesh, same_k, transform
+from .symmetry import IDENTITY, find_operations, infer_mesh, map_kpoints, mesh_points, reduce_mesh, same_k, transform
 from .wavecar import KBlock, Wavecar, g_vectors, reorder, write_wavecar
 
 
@@ -32,6 +34,8 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     next_steps: list[str] = field(default_factory=list)
     output: Path | None = None
+    #: called with a short text at every stage
+    progress: Callable[[str], None] = lambda text: None
 
     def fact(self, name, value):
         self.facts.append((name, str(value)))
@@ -221,105 +225,95 @@ def _mokp_error(geom: PairGeometry, m) -> float:
     return max(_norm_error(c, s) for per_spin in m.coef for c, s in zip(per_spin, geom.overlap(m.kpts)))
 
 
-def _half_mesh(points):
-    """One of k and -k with weights: both carry the same information."""
-    keep, weight = [], []
-    for k in points:
-        for i, q in enumerate(keep):
-            if same_k(-k, q):
-                weight[i] += 1.0
-                break
-        else:
-            keep.append(k)
-            weight.append(1.0)
-    return np.array(keep), np.array(weight) / len(points)
-
-
-def _kp_error(geom: PairGeometry, system, path, mesh) -> float:
+def _kp_error(geom: PairGeometry, system, kp: KpData) -> float:
     """Deviation of the electron count, which only the right image choice gets right."""
-    kpts, w = _half_mesh(mesh.points())
-    s = geom.overlap(kpts)
-    with KpReader(path) as reader:
-        pk, _ = geom.density_from_kp(reader, mesh.size, kpts)
-    nel = sum(x * np.trace(a @ b).real for p in pk for x, a, b in zip(w, p, s))
-    return float(abs(nel - (system.nelectron or round(nel))))
+    nel = geom.electrons(kp)
+    return abs(nel - (system.nelectron or round(nel)))
 
 
-def _load_kp(system, path, mesh, rep) -> tuple[Source, PairGeometry]:
-    size = mesh.size
-    with KpReader(path) as reader:
-        check_layout(reader.layout, system.atom_basis, path)
+def _read_kp(system, path) -> tuple[KpData, PairGeometry, float]:
+    """The file and the geometry whose image cells fit it."""
+    kp = KpData.read(path, _geometry(system))
     if gauge.is_ambiguous(system):
-        geom, _ = gauge.choose(system, lambda g: _kp_error(g, system, path, mesh), good=1e-2)
+        geom, err = gauge.choose(system, lambda g: _kp_error(g, system, kp), good=1e-2)
     else:
         geom = _geometry(system)
-    kpts, w = _half_mesh(mesh.points())
+        err = _kp_error(geom, system, kp)
+    return kp, geom, err
+
+
+def _load_kp(system, path, kmesh, rep) -> tuple[Source, PairGeometry]:
+    kp, geom, _ = _read_kp(system, path)
+    mesh = Mesh(kmesh.size, kmesh.shift)
+    nel = geom.electrons(kp)
+    if abs(nel - round(nel)) > 0.02:
+        if abs(nel - round(nel)) > 0.2:
+            raise WaveBridgeError(f"{path} does not belong to this input: it gives {nel:.3f} electrons")
+        rep.warn(f"the density matrix adds up to {nel:.3f} electrons")
+    folded, found = geom.fold(kp, mesh)
+    full = 2.0 if len(kp.data) == 1 else 1.0
+    del kp
+    kpts = mesh.points[mesh.half]
     s = geom.overlap(kpts)
-    with KpReader(path) as reader:
-        nspin = reader.nspin
-        pk, found = geom.density_from_kp(reader, size, kpts)
-    full = 2.0 if nspin == 1 else 1.0
     coef, occ = [], []
-    for p in pk:
-        nel = sum(wk * np.trace(a @ b).real for wk, a, b in zip(w, p, s)) / full
-        if abs(nel - round(nel)) > 0.02:
-            if found.all():
-                raise WaveBridgeError(f"{path} does not belong to this input: it gives {nel * full:.3f} electrons")
-            rep.warn(f"the density matrix adds up to {nel * full:.3f} electrons")
-        nocc = round(nel)
-        if not found.all():
-            p, change = geom.complete_density(p, s, kpts, size, found, nocc, full, weights=w)
-            rep.fact("blocks not in .kp file", f"{100 * (~found).mean():.1f} %, recovered to {change:.0e}")
-            if change > 1e-3:
-                rep.warn("some distant blocks of the density matrix could not be recovered; "
-                         "print &MO_KP in CP2K for an exact transfer")
-        cs, os_ = [], []
-        for a, b in zip(p, s):
-            c, n = natural_orbitals(a, b)
-            n = n / full
-            if n[0] > 1.2 or n[-1] < -0.2:
-                raise WaveBridgeError(
-                    f"{path} does not belong to this input: occupations from {n[-1]:.2f} to {n[0]:.2f}"
-                )
-            use = n > 1e-3
-            use[:nocc] = True
-            cs.append(c[:, use])
-            os_.append(np.clip(n[use], 0, 1))
-        coef.append(cs)
-        occ.append(os_)
-    return Source(kpts, coef, None, occ, (size, mesh.shift), "k-point density matrix (.kp)", w), geom
+    for t in folded:
+        raw = [natural_orbitals(geom.unpack(p), x) for p, x in zip(mesh.to_k(t)[mesh.half], s)]
+        if found.all():
+            low, high = min(n[-1] for _, n in raw) / full, max(n[0] for _, n in raw) / full
+            if high > 1.2 or low < -0.2:
+                raise WaveBridgeError(f"{path} does not belong to this input: occupations from {low:.2f} to {high:.2f}")
+            keep = [np.maximum(n / full, 0) for _, n in raw]
+        else:
+            count = sum(w * n.sum() for w, (_, n) in zip(mesh.weights, raw)) / full
+            keep = _filled([n for _, n in raw], mesh.weights, round(count))
+        coef.append([c[:, n > 1e-3] for (c, _), n in zip(raw, keep)])
+        occ.append([np.minimum(n[n > 1e-3], 1) for n in keep])
+    if not found.all():
+        rep.fact("blocks not in .kp file", f"{100 * (~found).mean():.1f} %, restored by filling whole orbitals")
+    return Source(kpts, coef, None, occ, (mesh.size, tuple(mesh.shift)), "k-point density matrix (.kp)", mesh.weights), geom
+
+
+def _filled(occupations, weights, count) -> list[np.ndarray]:
+    """Occupations 1 or 0, filled from the largest natural occupation downwards.
+
+    CP2K drops P(R) for atoms too far apart to overlap, which blurs the
+    occupations, but hardly turns the space of the occupied orbitals (1e-4 or
+    less, below the difference between the GTH and PAW methods).
+    """
+    size = [len(n) for n in occupations]
+    order = np.argsort(-np.concatenate(occupations), kind="stable")
+    filled = np.cumsum(np.repeat(weights, size)[order])
+    out = np.zeros(len(order))
+    out[order] = filled <= count + 1e-6
+    return np.split(out, np.cumsum(size)[:-1])
 
 
 def _interpolated(src: Source, geom: PairGeometry, targets, rep: Report) -> Source:
     """Orbitals at k-points that the CP2K run did not have, through P(R)."""
-    size, shift = src.mesh
-    points = mesh_points(size, shift)
+    mesh = Mesh(*src.mesh)
+    hits = map_kpoints(mesh.points[mesh.half], src.kpts, [IDENTITY])
+    if any(h is None for h in hits):
+        raise WaveBridgeError(
+            "the k-points in the CP2K file are reduced by symmetry; run CP2K with SYMMETRY OFF "
+            "in &KPOINTS, or use the same k-mesh in VASP"
+        )
     s_new = geom.overlap(targets)
     coef, occ = [], []
     purity = 1.0
     for per_c, per_o in zip(src.coef, src.occ):
-        pk = []
-        for k in points:
-            hit = map_kpoint(k, src.kpts, [IDENTITY])
-            if hit is None:
-                raise WaveBridgeError(
-                    "the k-points in the CP2K file are reduced by symmetry; run CP2K with SYMMETRY OFF "
-                    "in &KPOINTS, or use the same k-mesh in VASP"
-                )
-            i, _, rev = hit
-            p = (per_c[i] * per_o[i]) @ per_c[i].conj().T
-            pk.append(p.conj() if rev else p)
-        nel = np.mean([o.sum() for o in (per_o[map_kpoint(k, src.kpts, [IDENTITY])[0]] for k in points)])
-        nocc = round(float(nel))
+        p = np.array([geom.pack(q.conj() if rev else q) for q, rev in
+                      (((per_c[i] * per_o[i]) @ per_c[i].conj().T, rev) for i, _, rev in hits)])
+        nocc = round(float(sum(w * per_o[i].sum() for w, (i, _, _) in zip(mesh.weights, hits))))
+        classes = mesh.to_classes(mesh.unfold(p))
         cs, os_ = [], []
-        for p, s in zip(geom.interpolate_density(pk, points, size, targets), s_new):
-            c, n = natural_orbitals(p, s)
+        for v, s in zip(geom.interpolate(classes, mesh, targets), s_new):
+            c, n = natural_orbitals(geom.unpack(v), s)
             purity = min(purity, float(n[:nocc].mean()))
             cs.append(c[:, :nocc])
             os_.append(np.ones(nocc))
         coef.append(cs)
         occ.append(os_)
-    text = f"the CP2K run has a {'x'.join(map(str, size))} k-mesh; orbitals at other k-points are interpolated"
+    text = f"the CP2K run has a {'x'.join(map(str, mesh.size))} k-mesh; orbitals at other k-points are interpolated"
     if purity < 0.9:
         text += f", and badly so (purity {purity:.2f}). Expect little help from this guess: use the same mesh in both codes"
     rep.warn(text)
@@ -331,8 +325,8 @@ def _interpolated(src: Source, geom: PairGeometry, targets, rep: Report) -> Sour
 
 
 def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nbands=None, ispin=None,
-            drop_lowest=0, gamma_only=False, cp2k_data=None, force=False, potcars=None) -> Report:
-    rep = Report()
+            drop_lowest=0, gamma_only=False, cp2k_data=None, force=False, potcars=None, progress=None) -> Report:
+    rep = Report(progress=progress or (lambda text: None))
     system = read_system(cp2k_input, cp2k_data)
     restart = Path(restart) if restart else find_restart(system)
     if not restart.is_file():
@@ -379,16 +373,17 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
     if gamma_only and (len(kpts) > 1 or np.abs(kpts).max() > 1e-9):
         raise WaveBridgeError("--gamma-only is for vasp_gam, which has the Gamma point only")
 
+    rep.progress(f"reading {restart.name} ({restart.stat().st_size / 1e6:.0f} MB)")
     src, geom = load_source(system, restart, rep)
     rep.fact("source", f"{restart.name}: {src.kind}")
     ispin = ispin or setup.ispin or len(src.coef)
     src = _match_spin(src, ispin, geom, rep)
 
     # crystal symmetry may swap the sublattices of a magnetic structure, +k/-k never does
-    hits = [map_kpoint(k, src.kpts, ops if ispin == 1 else [IDENTITY]) for k in kpts]
+    hits = map_kpoints(kpts, src.kpts, ops if ispin == 1 else [IDENTITY])
     if any(h is None for h in hits):
         src = _interpolated(src, geom, kpts, rep)
-        hits = [map_kpoint(k, src.kpts, [IDENTITY]) for k in kpts]
+        hits = map_kpoints(kpts, src.kpts, [IDENTITY])
 
     if moved or strained:
         geom = _carry(geom, system, cell, setup.poscar, order, shift)
@@ -427,10 +422,12 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
     fermi = _fermi(src)
     for s in range(ispin):
         for ik, (k, (i, op, rev)) in enumerate(zip(kpts, hits)):
+            rep.progress(f"k-point {s * len(kpts) + ik + 1} of {ispin * len(kpts)}")
             n = min(nbands, src.coef[s][i].shape[1])
             occ = np.zeros(nbands)
             occ[:n] = src.occ[s][i][:n]
             k_src = src.kpts[i]
+            real = is_real(src.coef[s][i], k_src)
             g_src, g_out = g_vectors(k_src, cell, encut), g_vectors(k, cell, encut)
             full = occ[:n] > 1e-3
             if paw:
@@ -446,12 +443,13 @@ def to_vasp(cp2k_input, restart=None, vasp_dir=None, output=None, encut=None, nb
                 c *= np.exp(-2j * np.pi * ((g_src + k_src) @ shift))[:, None]
             c = transform(c, g_src, k_src, op, rev, k, g_out)
             if nbands > n:
-                c = np.concatenate([c, smooth_complement(c, nbands - n, k, g_out, cell)], axis=1)
+                c = np.concatenate([c, smooth_complement(c, nbands - n, k, g_out, cell, real)], axis=1)
             eig = _energies(src, s, i, n, nbands, occ, fermi)
             blocks[s].append(KBlock(np.asarray(k, float), eig, occ))
             if gamma_only:
                 c = _half(c, occ > 1e-3, g_out, g_vectors(k, cell, encut, gamma_half=True))
             data[s, ik] = c.astype(np.complex64)
+    rep.progress(f"writing {out_path.name}")
     write_wavecar(out_path, cell, encut, fermi, blocks, lambda s, k: data[s, k], gamma_only)
 
     rep.output = out_path
@@ -647,8 +645,8 @@ def _half(c, occupied, g_full, g_half) -> np.ndarray:
 # -- VASP -> CP2K --------------------------------------------------------------
 
 
-def to_cp2k(wavecar, cp2k_input, output=None, cp2k_data=None, force=False, poscar=None) -> Report:
-    rep = Report()
+def to_cp2k(wavecar, cp2k_input, output=None, cp2k_data=None, force=False, poscar=None, progress=None) -> Report:
+    rep = Report(progress=progress or (lambda text: None))
     wavecar = Path(wavecar)
     if wavecar.is_dir():
         wavecar = wavecar / "WAVECAR"
@@ -701,7 +699,6 @@ def _calibrated(system, rep) -> PairGeometry:
     """Geometry with CP2K's choice of images, checked against an older file if needed."""
     if not gauge.is_ambiguous(system):
         return _geometry(system)
-    mesh = _system_mesh(system)
     folder = system.path.parent
     for path in sorted([*folder.glob("*.mokp"), *folder.glob("*.kp")], key=lambda p: -p.stat().st_mtime):
         try:
@@ -711,9 +708,7 @@ def _calibrated(system, rep) -> PairGeometry:
                     continue
                 geom, err = gauge.choose(system, lambda g, m=m: _mokp_error(g, m))
             else:
-                with KpReader(path) as reader:
-                    check_layout(reader.layout, system.atom_basis, path)
-                geom, err = gauge.choose(system, lambda g, p=path: _kp_error(g, system, p, mesh), good=1e-2)
+                _, geom, err = _read_kp(system, path)
         except (WaveBridgeError, ValueError):
             continue
         if err < 0.02:
@@ -789,6 +784,7 @@ def _write_gamma(wav, system, geom, shift, nspin, path, rep):
     spins, worst = [], 1.0
     fit = _core_fit(system, geom, wav, [[0, 0, 0]], [s], rep)
     for isp in range(nspin):
+        rep.progress(f"spin {isp + 1} of {nspin}")
         source = min(isp, wav.nspin - 1)
         blk = wav.blocks[source][ik]
         nocc = counts[isp]
@@ -840,9 +836,9 @@ def _write_kp(wav, system, geom, ops, shift, nspin, path, rep):
     size, mshift = infer_mesh(wav.kpts)
     if wav.nspin == 2:
         ops = _spin_safe(wav, ops, rep)
-    points = mesh_points(size, mshift)
-    todo, weights = _half_mesh(points)
-    hits = [map_kpoint(k, wav.kpts, ops) for k in todo]
+    mesh = Mesh(size, mshift)
+    todo, weights = mesh.points[mesh.half], mesh.weights
+    hits = map_kpoints(todo, wav.kpts, ops)
     if any(h is None for h in hits):
         raise WaveBridgeError(
             f"the {wav.nk} k-points in the WAVECAR do not add up to a regular "
@@ -860,6 +856,7 @@ def _write_kp(wav, system, geom, ops, shift, nspin, path, rep):
     for isp in range(wav.nspin):
         cache, per_k = {}, []
         for ik, (k, sk, w, (i, op, rev)) in enumerate(zip(todo, s, weights, hits)):
+            rep.progress(f"k-point {isp * len(todo) + ik + 1} of {wav.nspin * len(todo)}")
             occ_all = wav.blocks[isp][i].occ
             use = np.flatnonzero(occ_all > 1e-6)
             occ = np.clip(occ_all[use], 0, None)
@@ -873,16 +870,17 @@ def _write_kp(wav, system, geom, ops, shift, nspin, path, rep):
             coef, kept = fit(ik, c, k, g_out)
             worst = min(worst, float(kept[occ > 1e-3].min()))
             coef = orthonormalise(coef, occ, sk)
-            per_k.append(full * (coef * occ) @ coef.conj().T)
-        density.append(per_k)
+            per_k.append(geom.pack(full * (coef * occ) @ coef.conj().T))
+        density.append(mesh.to_classes(mesh.unfold(np.array(per_k))))
     _check_electrons(system, round(total, 3), rep)
     if nspin > wav.nspin:
         density = density * 2
+    rep.progress(f"writing {path.name}")
     cells = geom.kp_images()
     write_kp(path, ShellLayout.from_basis(system.atom_basis), cells,
-             lambda isp, ic: geom.kp_matrix(cells[ic], todo, weights, density[isp]), nspin)
+             lambda isp, ic: geom.kp_matrix(cells[ic], density[isp], mesh), nspin)
     rep.fact("target", "k-point density matrix (.kp)")
-    rep.fact("VASP k-points", f"{wav.nk} stored, {len(points)} in the full mesh")
+    rep.fact("VASP k-points", f"{wav.nk} stored, {mesh.count} in the full mesh")
     rep.fact("symmetry operations", len(ops))
     rep.fact("image cells", len(cells))
     _fit_quality(rep, worst)

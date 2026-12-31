@@ -65,11 +65,11 @@ def solid_harmonic_matrix(l: int) -> np.ndarray:
 def solid_harmonics(l: int, xyz: np.ndarray) -> np.ndarray:
     """r^l Y_lm for points xyz (n, 3); returns (n, 2l + 1)."""
     if l == 0:
-        return np.full((len(xyz), 1), 1.0 / sqrt(4 * pi))
+        return np.full((len(xyz), 1), 1.0 / sqrt(4 * pi), xyz.dtype)
     pw = [np.ones_like(xyz)]
     for _ in range(l):
         pw.append(pw[-1] * xyz)
     mono = np.stack(
         [pw[a][:, 0] * pw[b][:, 1] * pw[c][:, 2] for a, b, c in cartesian_exponents(l)], axis=1
     )
-    return mono @ solid_harmonic_matrix(l).T
+    return mono @ solid_harmonic_matrix(l).T.astype(xyz.dtype)

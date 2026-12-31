@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from .basis import BasisSet, overlap_blocks
 from .cp2k_files import KpReader, ShellLayout
 from .errors import WaveBridgeError
-from .linalg import cholesky
-
-TWO_PI = 2 * np.pi
+from .mesh import TWO_PI, Mesh
 
 
 def wrap_positions(positions: np.ndarray, cell: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -33,20 +31,24 @@ def wrap_positions(positions: np.ndarray, cell: np.ndarray) -> tuple[np.ndarray,
     return out, s - n
 
 
-def class_cells(mesh) -> np.ndarray:
-    """One lattice vector per class of images on a k-mesh."""
-    n1, n2, n3 = (int(x) for x in mesh)
-    return np.array([(i, j, k) for i in range(n1) for j in range(n2) for k in range(n3)])
+@dataclass
+class Overlaps:
+    """Overlap integrals between two kinds of atoms, sorted by atom pair."""
 
-
-def class_index(cell, mesh) -> int:
-    i, j, k = (int(c) % int(n) for c, n in zip(cell, mesh))
-    return (i * int(mesh[1]) + j) * int(mesh[2]) + k
+    pair: np.ndarray  # index into PairGeometry.pairs
+    cells: np.ndarray
+    values: np.ndarray  # (n, nao_a * nao_b)
+    starts: np.ndarray  # first entry of every pair
+    block: np.ndarray  # the elements (pair, nao_a * nao_b) that each pair fills
 
 
 @dataclass
 class PairGeometry:
-    """Atoms in CP2K's gauge plus the bookkeeping of its symmetric storage."""
+    """Atoms in CP2K's gauge plus the bookkeeping of its symmetric storage.
+
+    Matrices are Hermitian, so only the blocks of atoms a <= b are kept, one
+    after the other in a flat array ("packed").
+    """
 
     cell: np.ndarray
     positions: np.ndarray  # wrapped, Bohr
@@ -58,17 +60,30 @@ class PairGeometry:
         self.sizes = np.array([b.nao for b in self.atom_basis])
         self.offsets = np.concatenate([[0], np.cumsum(self.sizes)])
         self.nao = int(self.offsets[-1])
-        self.ao_atom = np.repeat(np.arange(n), self.sizes)
         self.delta = self.positions[None, :, :] - self.positions[:, None, :]  # r_b - r_a
-        i, j = np.indices((n, n))
-        #: the stored block (a <= b) at image c is P_ab(sign * c)
-        self.sign = np.where((i + j) % 2 == 0, 1, -1)
-        self.upper = i < j
-        self.diag = i == j
+        self._overlaps = None
 
-    def spread(self, atom_matrix: np.ndarray) -> np.ndarray:
-        """Atom-pair quantity -> AO-pair quantity."""
-        return atom_matrix[np.ix_(self.ao_atom, self.ao_atom)]
+        a, b = np.triu_indices(n)
+        self.pairs = a, b
+        #: the stored block (a <= b) at image c is P_ab(sign * c)
+        self.sign = np.where(((a + b) % 2 == 0) | (a == b), 1, -1)
+        size = self.sizes[a] * self.sizes[b]
+        self.start = np.concatenate([[0], np.cumsum(size)])
+        self.packed = int(self.start[-1])
+        self.pair_of = np.repeat(np.arange(len(a)), size)
+        inside = np.arange(self.packed) - self.start[self.pair_of]
+        width = self.sizes[b][self.pair_of]
+        self.rows = self.offsets[a][self.pair_of] + inside // width
+        self.cols = self.offsets[b][self.pair_of] + inside % width
+        self._half = np.where(a == b, 0.5, 1.0)[self.pair_of]
+
+    def pack(self, full: np.ndarray) -> np.ndarray:
+        return full[..., self.rows, self.cols]
+
+    def unpack(self, v: np.ndarray) -> np.ndarray:
+        out = np.zeros((*v.shape[:-1], self.nao, self.nao), v.dtype)
+        out[..., self.rows, self.cols] = v * self._half
+        return out + np.swapaxes(out, -1, -2).conj()
 
     def cutoffs(self, eps=1e-13) -> np.ndarray:
         """Distance beyond which two atoms' functions do not overlap."""
@@ -82,190 +97,146 @@ class PairGeometry:
         grid = np.stack(np.meshgrid(*[np.arange(-m, m + 1) for m in n], indexing="ij"), -1).reshape(-1, 3)
         return grid[np.lexsort((grid[:, 0], grid[:, 1], grid[:, 2]))]
 
-    # -- overlap ---------------------------------------------------------------
-
-    def overlap(self, kpts: np.ndarray, eps=1e-13) -> list[np.ndarray]:
-        """S(k) for every k; real for Gamma."""
-        kpts = np.asarray(kpts, float)
-        real = [bool(np.all(np.abs(2 * k - np.round(2 * k)) < 1e-10)) for k in kpts]
-        out = [np.zeros((self.nao, self.nao), float if r else complex) for r in real]
-        cut = self.cutoffs(eps)
-        cells = self.cells_within(cut.max())
-        shifts = cells @ self.cell
-        groups: dict[int, list[int]] = {}
-        for i, b in enumerate(self.atom_basis):
-            groups.setdefault(id(b), []).append(i)
-        kinds = list(groups.values())
-        for x, atoms_a in enumerate(kinds):
-            for atoms_b in kinds[x:]:
-                self._add_overlap(out, real, kpts, cells, shifts, cut, np.array(atoms_a), np.array(atoms_b))
-        for s in out:
-            low = np.tril_indices(self.nao, -1)
-            s[low] = s.conj().T[low]
+    def moved(self, flips: np.ndarray) -> PairGeometry:
+        """The same crystal with atoms taken from other image cells (integers, one row per atom)."""
+        out = replace(self, positions=self.positions + flips @ self.cell)
+        a, b = self.pairs
+        back = flips[a] - flips[b]
+        out._overlaps = [replace(o, cells=o.cells + back[o.pair]) for o in self.overlaps()]
         return out
 
-    def _add_overlap(self, out, real, kpts, cells, shifts, cut, atoms_a, atoms_b):
-        ba, bb = self.atom_basis[atoms_a[0]], self.atom_basis[atoms_b[0]]
-        dmax2 = cut[atoms_a[0], atoms_b[0]] ** 2
-        na, nb = len(atoms_a), len(atoms_b)
-        blocks = [np.zeros((na * nb, ba.nao, bb.nao), s.dtype) for s in out]
-        delta = self.delta[np.ix_(atoms_a, atoms_b)].reshape(-1, 3)
-        found = []
-        for ic, t in enumerate(shifts):
-            d = delta + t
-            near = np.flatnonzero(np.einsum("ij,ij->i", d, d) < dmax2)
-            if len(near):
-                found.append((np.full(len(near), ic), near))
-        ic = np.concatenate([f[0] for f in found]) if found else np.zeros(0, int)
-        pair = np.concatenate([f[1] for f in found]) if found else np.zeros(0, int)
-        step = max(1, 4_000_000 // (ba.nao * bb.nao * 40))
-        for lo in range(0, len(ic), step):
-            i, p = ic[lo : lo + step], pair[lo : lo + step]
-            vals = overlap_blocks(ba, bb, delta[p] + shifts[i])
-            for ik, k in enumerate(kpts):
-                ph = np.exp(1j * TWO_PI * (cells[i] @ k))
-                if real[ik]:
-                    ph = ph.real
-                np.add.at(blocks[ik], p, ph[:, None, None] * vals)
-        for ik, s in enumerate(out):
-            for x, a in enumerate(atoms_a):
-                for y, b in enumerate(atoms_b):
-                    blk = blocks[ik][x * nb + y]
-                    if a <= b:
-                        s[self.offsets[a] : self.offsets[a + 1], self.offsets[b] : self.offsets[b + 1]] = blk
-                    else:
-                        s[self.offsets[b] : self.offsets[b + 1], self.offsets[a] : self.offsets[a + 1]] = blk.conj().T
+    # -- overlap ---------------------------------------------------------------
 
-    # -- Wigner-Seitz weights --------------------------------------------------
+    def overlaps(self, eps=1e-12) -> list[Overlaps]:
+        """<a in cell 0 | b in cell R> for all pairs a <= b in reach."""
+        if self._overlaps is None:
+            cut = self.cutoffs(eps)
+            cells = self.cells_within(cut.max())
+            shifts = cells @ self.cell
+            kind = np.unique([id(b) for b in self.atom_basis], return_inverse=True)[1]
+            a, b = self.pairs
+            self._overlaps = []
+            for x, y in sorted(set(zip(kind[a], kind[b]))):
+                which = np.flatnonzero((kind[a] == x) & (kind[b] == y))
+                self._overlaps.append(self._integrals(which, cells, shifts, cut[a[which[0]], b[which[0]]]))
+        return self._overlaps
 
-    def nearest_weight(self, cell: np.ndarray, mesh, sign: int) -> np.ndarray:
-        """1/degeneracy where image sign*cell is the closest one of its class.
+    def _integrals(self, which, cells, shifts, cut) -> Overlaps:
+        a, b = (x[which] for x in self.pairs)
+        ba, bb = self.atom_basis[a[0]], self.atom_basis[b[0]]
+        delta = self.delta[a, b]
+        pair, cell = [], []
+        for lo in range(0, len(which), 2000):
+            d = delta[lo : lo + 2000]
+            # |d + t|^2 without storing the vectors
+            r2 = np.einsum("ij,ij->i", d, d)[:, None] + 2 * d @ shifts.T + np.einsum("ij,ij->i", shifts, shifts)
+            i, j = np.nonzero(r2 < cut**2)
+            pair.append(i + lo)
+            cell.append(j)
+        i, j = np.concatenate(pair), np.concatenate(cell)
+        values = np.empty((len(i), ba.nao * bb.nao))
+        step = max(1, 2_000_000 // (ba.nao * bb.nao * 40))
+        for lo in range(0, len(i), step):
+            p, c = i[lo : lo + step], j[lo : lo + step]
+            values[lo : lo + step] = overlap_blocks(ba, bb, delta[p] + shifts[c]).reshape(len(p), -1)
+        starts = np.flatnonzero(np.diff(i, prepend=-1))
+        block = self.start[which[i[starts]]][:, None] + np.arange(ba.nao * bb.nao)
+        return Overlaps(which[i], cells[j], values, starts, block)
 
-        On a k-mesh N, P(R) repeats (up to a phase) with period N*a; every
-        class needs exactly one representative, best the shortest one.
-        """
-        mesh = np.asarray(mesh)
-        here = self.delta + (sign * cell) @ self.cell
-        d0 = np.linalg.norm(here, axis=-1)
-        best = np.ones_like(d0, bool)
-        deg = np.zeros_like(d0)
-        for l1 in (-1, 0, 1):
-            for l2 in (-1, 0, 1):
-                for l3 in (-1, 0, 1):
-                    d = np.linalg.norm(here + (np.array([l1, l2, l3]) * mesh) @ self.cell, axis=-1)
-                    best &= d > d0 - 1e-6
-                    deg += np.abs(d - d0) <= 1e-6
-        return np.where(best, 1.0 / deg, 0.0)
-
-    def nearest_cells(self, mesh) -> np.ndarray:
-        n = [np.arange(-m - 1, m + 2) for m in mesh]
-        return np.stack(np.meshgrid(*n, indexing="ij"), -1).reshape(-1, 3)
+    def overlap(self, kpts) -> list[np.ndarray]:
+        """S(k) for every k; real where possible."""
+        out = []
+        for k in np.asarray(kpts, float):
+            real = bool(np.all(np.abs(2 * k - np.round(2 * k)) < 1e-10))
+            v = np.zeros(self.packed, float if real else complex)
+            for o in self.overlaps():
+                angle = TWO_PI * (o.cells @ k)
+                ph = np.cos(angle) if real else np.exp(1j * angle)
+                v[o.block] = np.add.reduceat(ph[:, None] * o.values, o.starts, axis=0)
+            out.append(self.unpack(v))
+        return out
 
     # -- .kp file -> P(k) ------------------------------------------------------
 
-    def density_from_kp(self, reader: KpReader, mesh, kpts) -> tuple[list[list[np.ndarray]], np.ndarray]:
-        """P(k) for any k from a .kp file written with k-mesh `mesh`.
+    def electrons(self, kp: KpData) -> float:
+        """Number of electrons, summed in real space; wrong if the image cells do not fit."""
+        low = kp.cells.min(axis=0)
+        table = np.full(kp.cells.max(axis=0) - low + 1, -1)
+        table[tuple((kp.cells - low).T)] = np.arange(len(kp.cells))
+        a, b = self.pairs
+        twice = np.where(a == b, 1.0, 2.0)
+        total = 0.0
+        for o in self.overlaps():
+            c = o.cells * self.sign[o.pair][:, None] - low
+            ok = np.all((c >= 0) & (c < table.shape), axis=1)
+            image = np.full(len(c), -1)
+            image[ok] = table[tuple(c[ok].T)]
+            use = np.flatnonzero(image >= 0)
+            width = np.arange(o.values.shape[1])
+            for lo in range(0, len(use), 20000):
+                u = use[lo : lo + 20000]
+                at = self.start[o.pair[u]][:, None] + width
+                for data in kp.data:
+                    part = np.einsum("ij,ij->i", data[image[u][:, None], at], o.values[u])
+                    total += float(part @ twice[o.pair[u]])
+        return total
 
-        Exact for k on the mesh as long as every class of images is in the
-        file. Also returns, per class and atom pair, whether it was found.
+    def _shortest(self, cells: np.ndarray, size) -> np.ndarray:
+        """(cell, pair): 1/degeneracy where cell is the closest of its class, else 0."""
+        a, b = self.pairs
+        around = np.stack(np.meshgrid(*[(-1, 0, 1)] * 3, indexing="ij"), -1).reshape(-1, 3) * np.asarray(size)
+        out = np.empty((len(cells), len(a)))
+        for i, c in enumerate(cells):
+            here = self.delta[a, b] + (c * self.sign[:, None]) @ self.cell
+            d0 = np.linalg.norm(here, axis=1)
+            best, deg = np.ones(len(a), bool), np.zeros(len(a))
+            for t in around @ self.cell:
+                d = np.sqrt(((here + t) ** 2).sum(axis=1))
+                best &= d > d0 - 1e-6
+                deg += np.abs(d - d0) <= 1e-6
+            out[i] = np.where(best, 1 / deg, 0.0)
+        return out
+
+    def fold(self, kp: KpData, mesh: Mesh) -> tuple[list[np.ndarray], np.ndarray]:
+        """P(R) of a .kp file, one packed matrix per class of cells and spin.
+
+        Also returns, per class and atom pair, whether the file had it.
         """
-        kpts = np.asarray(kpts, float)
-        out = [[np.zeros((self.nao, self.nao), complex) for _ in kpts] for _ in range(reader.nspin)]
-        upper = self.spread(self.upper)
-        diag = self.spread(self.diag)
-        starts = self.offsets[:-1]
-        mesh = np.asarray(mesh)
-        found = np.zeros((int(np.prod(mesh)), self.natom, self.natom))
-        plus = self.sign > 0
-        for isp, cell, mat in reader.images():
-            wp, wm = self.nearest_weight(cell, mesh, 1), self.nearest_weight(cell, mesh, -1)
-            w = np.where(self.diag | plus, wp, wm)
-            if not w.any():
+        weight = self._shortest(kp.cells, mesh.size)
+        dtype = complex if np.any(mesh.shift) else float
+        out = [np.zeros((mesh.count, self.packed), dtype) for _ in kp.data]
+        found = np.zeros((mesh.count, len(self.sign)))
+        for ic, cell in enumerate(kp.cells):
+            if not weight[ic].any():
                 continue
-            if isp == 0:
-                stored = np.maximum.reduceat(np.maximum.reduceat(np.abs(mat), starts, 0), starts, 1) > 0
-                here = w * stored * (self.upper | self.diag)
-                found[class_index(cell, mesh)] += np.where(self.diag | plus, here, 0)
-                found[class_index(-cell, mesh)] += np.where(self.diag | plus, 0, here)
-            for ik, k in enumerate(kpts):
-                ph = np.exp(1j * TWO_PI * (cell @ k))
-                atom = np.where(self.diag | plus, ph, ph.conjugate()) * w
-                out[isp][ik] += self.spread(atom) * mat * (upper | diag)
-        for per_spin in out:
-            for ik, p in enumerate(per_spin):
-                off = p * upper
-                p[...] = off + off.conj().T + p * diag
-                p[...] = (p + p.conj().T) / 2
-        found += np.swapaxes(found[[class_index(-c, mesh) for c in class_cells(mesh)]], 1, 2) * self.upper.T
+            stored = np.maximum.reduceat(np.abs(kp.data[0][ic]), self.start[:-1]) > 0
+            for sign in (1, -1):
+                w = weight[ic] * (self.sign == sign)
+                if w.any():
+                    i = mesh.class_of(sign * cell)
+                    found[i] += w * stored
+                    f = w[self.pair_of] * mesh.phase(sign * cell)
+                    for t, data in zip(out, kp.data):
+                        t[i] += f * data[ic]
         return out, found > 0.999
 
-    def complete_density(self, pk, sk, kpts, mesh, found, nocc: int, maxocc: float, weights,
-                         steps=200, tol=1e-7):
-        """Fill in blocks that the .kp file does not contain.
-
-        CP2K drops P(R) for atoms too far apart to overlap. With integer
-        occupations P(k) S(k) is maxocc times a projector of rank nocc, which
-        fixes the missing blocks: project, refill, repeat (with Anderson
-        mixing). `weights` allow for a mesh from which -k was left out.
-        Returns (P(k), last change relative to maxocc).
-        """
-        cells = class_cells(mesh)
-        lost = [(c, self.spread(~f)) for c, f in zip(cells, found) if not f.all()]
-        if not lost:
-            return pk, 0.0
-        kpts = np.asarray(kpts)
-        phases = [np.exp(1j * TWO_PI * (kpts @ c)) for c, _ in lost]
-        ells = [cholesky(s) for s in sk]
-        where = [np.nonzero(mask) for _, mask in lost]
-        ends = np.cumsum([0] + [len(w[0]) for w in where])
-        x = np.zeros(ends[-1])  # the missing elements of P(R)
-
-        def refill():
-            new = [p.copy() for p in pk]
-            for at, lo, hi, ph in zip(where, ends, ends[1:], phases):
-                for p, f in zip(new, ph):
-                    p[at] += f * x[lo:hi]
-            return new
-
-        xs, rs, change = [], [], np.inf
-        cur = refill()
-        for _ in range(steps):
-            proj = []
-            for p, ell in zip(cur, ells):
-                a = ell.conj().T @ p @ ell
-                _, u = np.linalg.eigh((a + a.conj().T) / 2)
-                c = np.linalg.solve(ell.conj().T, u[:, -nocc:])
-                proj.append(maxocc * c @ c.conj().T)
-            res = np.concatenate([sum((w * f.conjugate() * p[at]).real for w, f, p in zip(weights, ph, proj))
-                                  for at, ph in zip(where, phases)]) - x
-            last, change = change, np.abs(res).max() / maxocc
-            if change > 2 * last:  # the extrapolation went astray: forget the history
-                xs, rs = [], []
-            xs, rs = (xs + [x])[-6:], (rs + [res])[-6:]
-            x = x + res
-            if len(rs) > 1 and change > tol:
-                dr = np.array([res - r for r in rs[:-1]])
-                dx = np.array([xs[-1] - y for y in xs[:-1]])
-                gamma = np.linalg.lstsq(dr @ dr.T, dr @ res, rcond=1e-12)[0]
-                x = x - gamma @ (dx + dr)
-            cur = refill()
-            if change < tol:
-                break
-        return cur, float(change)
-
-    def interpolate_density(self, pk: list[np.ndarray], kmesh_points, mesh, targets) -> list[np.ndarray]:
-        """P at new k-points from P on a full mesh (sensible for insulators)."""
-        kmesh_points = np.asarray(kmesh_points, float)
-        out = [np.zeros((self.nao, self.nao), complex) for _ in targets]
-        for cell in self.nearest_cells(mesh):
-            w = self.nearest_weight(cell, mesh, 1)
-            if not w.any():
-                continue
-            ph = np.exp(-1j * TWO_PI * (kmesh_points @ cell)) / len(kmesh_points)
-            pr = sum(f * p for f, p in zip(ph, pk)) * self.spread(w)
-            for p, k in zip(out, targets):
-                p += np.exp(1j * TWO_PI * (cell @ np.asarray(k))) * pr
-        return [(p + p.conj().T) / 2 for p in out]
+    def interpolate(self, t: np.ndarray, mesh: Mesh, targets) -> np.ndarray:
+        """Packed P at new k-points from the classes of a mesh (sensible for insulators)."""
+        a, b = self.pairs
+        delta = self.delta[a, b]
+        around = np.stack(np.meshgrid(*[np.arange(-2, 3)] * 3, indexing="ij"), -1).reshape(-1, 3) * mesh.size
+        targets = np.asarray(targets, float) - mesh.shift
+        out = np.zeros((len(targets), self.packed), complex)
+        for c, ti in zip(mesh.classes, t):
+            cells = around + (c + np.array(mesh.size) // 2) % mesh.size - np.array(mesh.size) // 2
+            d = np.sqrt(((delta[:, None, :] + (cells @ self.cell)[None]) ** 2).sum(axis=-1))
+            near = d < d.min(axis=1, keepdims=True) + 1e-6
+            w = near / near.sum(axis=1, keepdims=True)
+            use = near.any(axis=0)
+            f = np.exp(1j * TWO_PI * (targets @ cells[use].T)) @ w[:, use].T
+            for p, fk in zip(out, f):
+                p += fk[self.pair_of] * ti
+        return out
 
     # -- P(k) -> .kp file ------------------------------------------------------
 
@@ -276,26 +247,42 @@ class PairGeometry:
         keep = np.array(keep)
         return keep[np.lexsort((keep[:, 0], keep[:, 1], keep[:, 2], np.abs(keep).sum(1)))]
 
-    def kp_matrix(self, cell, kpts, weights, pk: list[np.ndarray], eps=1e-15) -> np.ndarray:
+    def kp_matrix(self, cell, t: np.ndarray, mesh: Mesh, eps=1e-15) -> np.ndarray:
         """The raw symmetric matrix that CP2K expects for one image cell."""
-        cut = self.cutoffs(eps)
-        upper, diag = self.spread(self.upper), self.spread(self.diag)
-        total = np.zeros((self.nao, self.nao))
+        a, b = self.pairs
+        cut = self.cutoffs(eps)[a, b]
+        near = np.linalg.norm(self.delta[a, b] + (np.asarray(cell) * self.sign[:, None]) @ self.cell, axis=1) < cut
+        v = np.zeros(self.packed)
         for sign in (1, -1):
-            r = sign * np.asarray(cell)
-            near = np.linalg.norm(self.delta + r @ self.cell, axis=-1) < cut
-            pairs = near & self.upper & (self.sign == sign)
-            if sign == 1:
-                pairs |= near & self.diag
-            if not pairs.any():
-                continue
-            pr = np.zeros((self.nao, self.nao))
-            for k, w, p in zip(kpts, weights, pk):
-                ph = w * np.exp(-1j * TWO_PI * (r @ np.asarray(k)))
-                pr += ph.real * p.real - ph.imag * p.imag
-            total += pr * self.spread(pairs)
-        off = total * upper
-        return off + off.T + total * diag
+            use = (near & (self.sign == sign))[self.pair_of]
+            if use.any():
+                r = sign * np.asarray(cell)
+                v[use] = (t[mesh.class_of(r)][use] * np.conj(mesh.phase(r))).real
+        out = np.zeros((self.nao, self.nao))
+        out[self.rows, self.cols] = v
+        off = self._half == 1.0
+        out[self.cols[off], self.rows[off]] = v[off]
+        return out
+
+
+@dataclass
+class KpData:
+    """Contents of a .kp file with packed matrices."""
+
+    cells: np.ndarray
+    data: np.ndarray  # (spin, image, packed)
+
+    @classmethod
+    def read(cls, path, geom: PairGeometry) -> KpData:
+        with KpReader(path) as reader:
+            check_layout(reader.layout, geom.atom_basis, path)
+            data = np.empty((reader.nspin, reader.nimage, geom.packed))
+            cells = np.empty((reader.nimage, 3), int)
+            at = geom.cols * geom.nao + geom.rows
+            for i, (spin, cell, matrix) in enumerate(reader.images()):
+                cells[i % reader.nimage] = cell
+                np.take(matrix.T.ravel(), at, out=data[spin, i % reader.nimage], mode="clip")
+        return cls(cells, data)
 
 
 def check_layout(layout: ShellLayout, atom_basis: list[BasisSet], path) -> None:

@@ -53,6 +53,18 @@ class FortranReader:
                 break
         return parts[0] if len(parts) == 1 else b"".join(parts)
 
+    def rows(self, count: int, n: int) -> np.ndarray:
+        """`count` records of n doubles each, as a (count, n) array."""
+        kind = np.dtype([("head", "<i4"), ("data", "<f8", (n,)), ("tail", "<i4")])
+        start = self._f.tell()
+        raw = self._f.read(count * kind.itemsize)
+        if len(raw) == count * kind.itemsize:
+            table = np.frombuffer(raw, kind)
+            if (table["head"] == 8 * n).all() and (table["tail"] == 8 * n).all():
+                return np.ascontiguousarray(table["data"])
+        self._f.seek(start)  # unusual or damaged: let the careful way decide
+        return np.array([self.doubles() for _ in range(count)])
+
     def ints(self) -> np.ndarray:
         return np.frombuffer(self.record(), "<i4")
 

@@ -144,10 +144,8 @@ class KpReader:
             ispin, nspin, nimage = (int(x) for x in head)
             for _ in range(nimage):
                 cell = f.ints()[1:].copy()
-                mat = np.empty((self.nao, self.nao), order="F")
-                for j in range(self.nao):  # by column; blocks of one atom are not symmetric
-                    mat[:, j] = f.doubles()
-                yield ispin - 1, cell, mat
+                # by column; blocks of one atom are not symmetric
+                yield ispin - 1, cell, f.rows(self.nao, self.nao).T
             if ispin == nspin:
                 return  # newer versions append entropy and Fermi level; not needed here
             head = f.ints()

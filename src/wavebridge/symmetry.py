@@ -97,19 +97,37 @@ def transform(c, g, kpt, op: Operation, reverse: bool, kpt_out, g_out) -> np.nda
     return reorder(gint, c, g_out)
 
 
+def _same(a, b) -> np.ndarray:
+    d = a - b
+    return np.all(np.abs(d - np.round(d)) < TOL_K, axis=-1)
+
+
+def _rotations(ops) -> np.ndarray:
+    return np.array([op.krot for op in ops])
+
+
 def map_kpoint(target, kpts, ops):
     """(index, operation, time reversal) that yields `target`, or None."""
-    for reverse in (False, True):
-        for i, k in enumerate(kpts):
-            if same_k(-k if reverse else k, target):
-                return i, IDENTITY, reverse
-    for op in ops:
-        for i, k in enumerate(kpts):
-            kk = op.k(k)
-            for reverse in (False, True):
-                if same_k(-kk if reverse else kk, target):
-                    return i, op, reverse
-    return None
+    return map_kpoints([target], kpts, ops)[0]
+
+
+def map_kpoints(targets, kpts, ops) -> list:
+    """map_kpoint for many targets."""
+    kpts = np.asarray(kpts, float)
+    signed = np.array([kpts, -kpts])
+    turned = None
+    out = []
+    for t in np.asarray(targets, float):
+        hit = np.argwhere(_same(signed, t))
+        if len(hit):
+            out.append((int(hit[0, 1]), IDENTITY, bool(hit[0, 0])))
+            continue
+        if turned is None:
+            r = np.einsum("oij,kj->oki", _rotations(ops), kpts)
+            turned = np.stack([r, -r], axis=2)  # operation, k-point, time reversal
+        hit = np.argwhere(_same(turned, t))
+        out.append((int(hit[0, 1]), ops[hit[0, 0]], bool(hit[0, 2])) if len(hit) else None)
+    return out
 
 
 def infer_mesh(kpts):
@@ -139,13 +157,14 @@ def mesh_points(size, shift) -> np.ndarray:
 
 def reduce_mesh(points, ops):
     """Irreducible k-points (first of each star, in mesh order) and weights."""
+    points = np.asarray(points, float)
+    turns = np.unique(np.concatenate([_rotations(ops), -_rotations(ops)]), axis=0)
+    left = np.ones(len(points), bool)
     reps, weights = [], []
-    for k in points:
-        for i, r in enumerate(reps):
-            if any(same_k(op.k(r), k) or same_k(-op.k(r), k) for op in ops):
-                weights[i] += 1
-                break
-        else:
+    for i, k in enumerate(points):
+        if left[i]:
+            star = _same((turns @ k)[:, None], points[None]).any(axis=0) & left
+            left &= ~star
             reps.append(k)
-            weights.append(1)
+            weights.append(np.count_nonzero(star))
     return np.array(reps), np.array(weights, float) / len(points)

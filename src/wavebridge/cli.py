@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 
 from . import __version__
 from .errors import WaveBridgeError
@@ -85,6 +86,12 @@ def _sort_paths(paths):
     return folder, restart
 
 
+def _show(text):
+    """One line that is overwritten; only for a person at a terminal."""
+    if sys.stderr.isatty():
+        print(f"\r\033[K{text}" + (" ..." if text else ""), end="", file=sys.stderr, flush=True)
+
+
 def _config(settings):
     from . import config
 
@@ -106,8 +113,9 @@ def _table(rows, indent="  "):
         print(f"{indent}{a:<{width}}  {b}")
 
 
-def _print_report(rep, where):
-    print(f"wrote {rep.output}")
+def _print_report(rep, where, start):
+    _show("")
+    print(f"wrote {rep.output} ({time.time() - start:.1f} s)")
     _table(rep.facts)
     for w in rep.warnings:
         print(f"\nnote: {w}")
@@ -118,19 +126,20 @@ def _print_report(rep, where):
 
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
+    start = time.time()
     try:
         if args.command == "to-vasp":
             from .convert import to_vasp
 
             vasp_dir, restart = _sort_paths(args.paths)
             rep = to_vasp(args.input, restart, vasp_dir, args.output, args.encut, args.nbands, args.ispin,
-                          args.drop_lowest, args.gamma_only, args.cp2k_data, args.force, args.potcar)
-            _print_report(rep, "INCAR settings that use it:")
+                          args.drop_lowest, args.gamma_only, args.cp2k_data, args.force, args.potcar, _show)
+            _print_report(rep, "INCAR settings that use it:", start)
         elif args.command == "to-cp2k":
             from .convert import to_cp2k
 
-            rep = to_cp2k(args.wavecar, args.input, args.output, args.cp2k_data, args.force, args.poscar)
-            _print_report(rep, "CP2K input settings that use it:")
+            rep = to_cp2k(args.wavecar, args.input, args.output, args.cp2k_data, args.force, args.poscar, _show)
+            _print_report(rep, "CP2K input settings that use it:", start)
         elif args.command == "config":
             _config(args.settings)
         elif args.command == "info":
@@ -151,6 +160,7 @@ def main(argv=None) -> int:
                 else:
                     print(f"  {r['spin']:<4}  {k:<26}  {r['bands'][0]:<6} {r['mean']:7.4f}  {r['worst']:7.4f}")
     except WaveBridgeError as exc:
+        _show("")
         print(f"wavebridge: {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:

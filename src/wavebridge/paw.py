@@ -17,11 +17,11 @@ import numpy as np
 from .atom import atomic_orbitals
 from .basis import BasisSet
 from .constants import CP2K_BOHR
-from .core import evaluate
 from .density import TWO_PI, PairGeometry
 from .errors import WaveBridgeError
 from .harmonics import solid_harmonics
-from .planewaves import to_plane_waves
+from .planewaves import _groups, add_atoms, gram, half_sphere, powers_of_i
+from .wavecar import reorder
 
 
 @dataclass
@@ -156,6 +156,11 @@ def spherical_bessel(l: int, x: np.ndarray) -> np.ndarray:
     return out
 
 
+def is_real(coef, kpt) -> bool:
+    """Whether orbitals are real functions."""
+    return not np.any(kpt) and not np.any(np.imag(coef))
+
+
 class PawTransform:
     """AO coefficients -> plane-wave coefficients of PAW pseudo-orbitals."""
 
@@ -173,7 +178,7 @@ class PawTransform:
         self._wdir = np.repeat(wt, n) * TWO_PI / n
         self._reach = np.array([np.sqrt(15.0 / b.min_exp) for b in geom.atom_basis])
         self._cells = geom.cells_within(self._reach.max() + 4.0)
-        self._tables, self._cache, self._room = {}, {}, 2**30
+        self._tables, self._waves, self._cache, self._room = {}, {}, {}, 2**30
 
     def _radial(self, a: int):
         """(radial grid, tables per l), shared by all atoms of a kind.
@@ -215,12 +220,12 @@ class PawTransform:
         out, size = [], 0
         for b in range(geom.natom):
             d = geom.delta[a, b] + shifts
-            near = np.flatnonzero(np.linalg.norm(d, axis=1) < self._reach[b] + radii.max())
+            far = np.linalg.norm(d, axis=1)
+            near = np.flatnonzero(far < self._reach[b] + radii.max())
             if not len(near):
                 continue
-            f = evaluate(geom.atom_basis[b], (pts[None] - d[near][:, None]).reshape(-1, 3))
-            f = f.reshape(len(near) * len(radii), len(self._dirs), -1)
-            f = np.matmul(ylm.T, f).reshape(len(near), len(radii), ylm.shape[1], -1)
+            near = near[np.argsort(far[near])]
+            f = _expand(geom.atom_basis[b], pts, d[near], far[near] - radii.max(), len(radii), ylm)
             out.append((b, self._cells[near], f))
             size += f.nbytes
         if self._room > size:  # worth keeping when there are several k-points
@@ -232,79 +237,126 @@ class PawTransform:
         """Radial functions around atom a: (nr, nlm, n) and the n AOs that reach it."""
         parts, index = [], []
         for b, cells, f in self._neighbours(a, radii, lmax):
-            ph = np.exp(1j * TWO_PI * (cells @ k)) if np.any(k) else np.ones(len(cells))
-            parts.append(np.tensordot(ph, f, axes=1))
+            angle = TWO_PI * (cells @ k)
+            flat = f.reshape(len(f), -1)
+            x = (np.cos(angle).astype(f.dtype) @ flat).astype(complex)
+            if np.any(k):
+                x.imag = np.sin(angle).astype(f.dtype) @ flat
+            parts.append(x.reshape(f.shape[1:]))
             index.append(np.arange(self.geom.offsets[b], self.geom.offsets[b + 1]))
         return np.concatenate(parts, axis=2), np.concatenate(index)
 
-    def _add_cores(self, out, kpt, g, coef=None, aug=None):
-        """Add what changes inside the spheres to plane-wave coefficients `out`.
+    def _bessel(self, atom: int, l: int, points: np.ndarray, qmax: float):
+        """j_l(q r) at the points r, tabulated on a fine grid of q."""
+        key = (id(self.waves[atom]), l)
+        if key not in self._waves or self._waves[key][0] < qmax:
+            n = int(qmax / 0.01) + 4
+            self._waves[key] = (n - 3) * 0.01, spherical_bessel(l, np.outer(np.arange(-1, n) * 0.01, points))
+        return self._waves[key][1]
 
-        With coef = None the columns of `out` are the AOs themselves.
-        """
+    def _transform(self, coef: np.ndarray, kpt, g, aug=None) -> np.ndarray:
+        """Orbitals in plane waves, with the pseudo partial waves inside the spheres."""
         geom, k = self.geom, np.asarray(kpt, float)
         frac = g + k
         q = frac @ (TWO_PI * np.linalg.inv(geom.cell).T)
         qn = np.linalg.norm(q, axis=1)
         unit = q / np.where(qn > 0, qn, 1.0)[:, None]
         scaled = geom.positions @ np.linalg.inv(geom.cell)
-        pref = 4 * np.pi / np.sqrt(abs(np.linalg.det(geom.cell)))
-        cut = 1e-6 if out.dtype == np.complex64 else 1e-8
-        left, right = [], []
-        bessel = {}
-        for a in range(geom.natom):
-            grid, tables = self._radial(a)
-            val, index = self._channel(a, grid, max(t[0] for t in tables), k)
-            if coef is not None:
+        norm = 1 / np.sqrt(abs(np.linalg.det(geom.cell)))
+        out = np.zeros((len(g), coef.shape[1]), np.complex64)
+        # atoms with the same basis set and the same potential
+        kinds: dict[tuple, list[int]] = {}
+        for atoms in _groups(geom):
+            for a in atoms:
+                kinds.setdefault((atoms[0], id(self.waves[a]), id(self.starts[a])), []).append(a)
+        at, step = qn / 0.01, np.arange(-1, 3)
+        base = np.floor(at).astype(int)
+        at = (at - base).astype(np.float32)[:, None]
+        # cubic interpolation in q
+        cubic = [-at * (at - 1) * (at - 2) / 6, (at + 1) * (at - 1) * (at - 2) / 2,
+                 -(at + 1) * at * (at - 2) / 2, (at + 1) * at * (at - 1) / 6]
+        for atoms in kinds.values():
+            basis = geom.atom_basis[atoms[0]]
+            grid, tables = self._radial(atoms[0])
+            turn = powers_of_i(basis.momenta)[:, None]
+            shapes = [(basis.fourier(q) * norm).astype(np.float32)]
+            changes = {l: [] for l, *_ in tables}
+            for a in atoms:
+                val, index = self._channel(a, grid, max(changes), k)
                 val = val @ coef[index]
-            phase = np.exp(-1j * TWO_PI * (frac @ scaled[a]))
-            for l, coefficients, ri, change, aug_l in tables:
-                here = val[:, l * l : (l + 1) ** 2]
-                if aug is not None:
-                    c = np.einsum("jr,rmb->jmb", coefficients, here)
-                    aug += np.einsum("imb,ij,jmc->bc", c.conj(), aug_l, c, optimize=True)
-                diff = np.einsum("sr,rmb->smb", change, here)
-                key = (id(self.waves[a]), l)
-                if key not in bessel:
-                    y = solid_harmonics(l, unit)
-                    if l:
-                        y[qn == 0] = 0
-                    bessel[key] = (spherical_bessel(l, np.outer(qn, ri)), y)
-                j, y = bessel[key]
-                for m in range(2 * l + 1):
-                    # few radial shapes matter; a truncated SVD saves most of the work
-                    u, sv, vh = np.linalg.svd(diff[:, m], full_matrices=False)
-                    n = max(1, int((sv > cut * max(sv[0], 1e-30)).sum()))
-                    left.append(((pref * (-1j) ** l * phase * y[:, m])[:, None] * (j @ (u[:, :n] * sv[:n]))).astype(out.dtype))
-                    if coef is None:
-                        wide = np.zeros((n, geom.nao), out.dtype)
-                        wide[:, index] = vh[:n]
-                        right.append(wide)
-                    else:
-                        right.append(vh[:n].astype(out.dtype))
-            if sum(x.shape[1] for x in left) > 300 or a == geom.natom - 1:
-                many, few = np.concatenate(left, axis=1), np.concatenate(right)
-                for lo in range(0, len(out), 4096):
-                    out[lo : lo + 4096] += many[lo : lo + 4096] @ few
-                left, right = [], []
+                for l, coefficients, _, change, aug_l in tables:
+                    here = val[:, l * l : (l + 1) ** 2].reshape(len(grid), -1)
+                    if aug is not None:
+                        c = (coefficients @ here).reshape(-1, coef.shape[1])
+                        aug += c.conj().T @ (np.kron(aug_l, np.eye(2 * l + 1)) @ c)
+                    changes[l].append(change @ here)
+            blocks = [[turn * coef[geom.offsets[a] : geom.offsets[a + 1]]] for a in atoms]
+            for l, _, ri, *_ in tables:
+                # a few radial shapes describe the change in all atoms
+                gram = sum((x @ x.conj().T).real for x in changes[l])
+                w, u = np.linalg.eigh(gram)
+                u = u[:, w > 1e-10 * max(w[-1], 1e-300)]
+                table = (self._bessel(atoms[0], l, ri, qn.max()) @ u * 4 * np.pi * norm).astype(np.float32)
+                radial = sum(c * table[base + 1 + s] for c, s in zip(cubic, step))
+                y = solid_harmonics(l, unit)
+                if l:
+                    y[qn == 0] = 0
+                shapes.append((radial[:, :, None] * y.astype(np.float32)[:, None, :]).reshape(len(g), -1))
+                for block, x in zip(blocks, changes[l]):
+                    block.append(powers_of_i(l) * (u.T @ x).reshape(-1, coef.shape[1]))
+            add_atoms(out, frac, scaled[atoms], np.concatenate(shapes, axis=1), [np.concatenate(b) for b in blocks])
+        return out
 
     def __call__(self, coef: np.ndarray, kpt, g):
         """(plane-wave coefficients, PAW overlap matrix of the orbitals)."""
-        out = to_plane_waves(self.geom, coef, kpt, g)
         aug = np.zeros((coef.shape[1],) * 2, complex)
-        self._add_cores(out, kpt, g, coef, aug)
-        return out, out.conj().T @ out + aug
+        real = is_real(coef, kpt)
+        if real:  # c(-G) = c(G)*
+            rows = half_sphere(g)
+            half = self._transform(coef, kpt, g[rows], aug)
+            out = reorder(-g[rows], half.conj(), g)
+            out[rows] = half
+        else:
+            out = self._transform(coef, kpt, g, aug)
+        return out, gram(out, g, real) + aug
 
     def matrix(self, kpt, g) -> np.ndarray:
         """The whole transformation as a matrix (npw, nao), single precision."""
-        geom = self.geom
-        out = np.zeros((len(g), geom.nao), np.complex64)
-        for b in range(0, geom.nao, 256):
-            unit = np.zeros((geom.nao, min(256, geom.nao - b)))
-            unit[np.arange(b, b + unit.shape[1]), np.arange(unit.shape[1])] = 1.0
-            out[:, b : b + 256] = to_plane_waves(geom, unit, kpt, g)
-        self._add_cores(out, kpt, g)
-        return out
+        return self._transform(np.eye(self.geom.nao), kpt, g)
+
+
+def _expand(basis: BasisSet, pts, centers, closest, nr, ylm) -> np.ndarray:
+    """Functions of `basis` at several centers, in radial functions around the origin.
+
+    pts = nr radii times all directions; ylm (directions, lm) includes the
+    weights. Returns (center, nr, lm, function). `closest` (ascending) bounds the
+    distance between a center and the points, so that tight Gaussians can be
+    skipped for all but the nearest centers.
+    """
+    kind = np.float32
+    ylm = ylm.T.astype(kind)
+    out = np.empty((len(centers), nr, len(ylm), basis.nao), kind)
+    step = max(1, 40000 // len(pts))
+    lmax = max(s.l for st in basis.sets for s in st.shells)
+    for lo in range(0, len(centers), step):
+        part = slice(lo, lo + step)
+        xyz = (pts[None] - centers[part][:, None]).reshape(-1, 3).astype(kind)
+        r2 = np.einsum("ij,ij->i", xyz, xyz)
+        low = max(float(closest[lo]), 0.0) ** 2
+        angular = [solid_harmonics(l, xyz) for l in range(lmax + 1)]
+        cols = np.zeros((len(xyz), basis.nao), kind)
+        at = 0
+        for st in basis.sets:
+            use = st.exps * low < 20
+            gauss = np.exp(-r2[:, None] * st.exps[use].astype(kind)) if use.any() else None
+            for s in st.shells:
+                n = 2 * s.l + 1
+                if gauss is not None:
+                    cols[:, at : at + n] = (gauss @ s.coefs[use].astype(kind))[:, None] * angular[s.l]
+                at += n
+        f = np.matmul(ylm, cols.reshape(-1, ylm.shape[1], basis.nao))
+        out[part] = f.reshape(-1, nr, len(ylm), basis.nao)
+    return out
 
 
 class PawFit:
